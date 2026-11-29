@@ -1383,6 +1383,77 @@ pub(super) struct Glass {
 
 const _: () = assert!(std::mem::size_of::<Glass>() == 368);
 
+/// What the glass program shades a material with, pushed per draw;
+/// `GlassShading` in `shaders/glass.glsl`, fields as in `Glass`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct GlassShading {
+    shape: [f32; 4],
+    radii: [f32; 4],
+    frost: [f32; 4],
+    frost_limits: [f32; 4],
+    tint: [f32; 4],
+    to_material0: [f32; 4],
+    to_material1: [f32; 4],
+    normal_transform: [f32; 4],
+    overlay: [f32; 4],
+    thickness: f32,
+    refractive_index: f32,
+    dispersion: f32,
+    bevel_width_scale: f32,
+    refraction_depth_scale: f32,
+    light_angle: f32,
+    light_intensity: f32,
+    edge_strength: f32,
+    rim_width: f32,
+    rim_falloff: f32,
+    opposite_light_strength: f32,
+    saturation: f32,
+    tint_strength: f32,
+    brightness: f32,
+    opacity: f32,
+    material_opacity: f32,
+    mode: u32,
+    shaped_blur: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassShading>() == 216);
+
+impl Glass {
+    /// The fields the glass program shades this material with.
+    pub(super) fn shading(&self) -> GlassShading {
+        GlassShading {
+            shape: self.shape,
+            radii: self.radii,
+            frost: self.frost,
+            frost_limits: self.frost_limits,
+            tint: self.tint,
+            to_material0: self.to_material0,
+            to_material1: self.to_material1,
+            normal_transform: self.normal_transform,
+            overlay: self.overlay,
+            thickness: self.thickness,
+            refractive_index: self.refractive_index,
+            dispersion: self.dispersion,
+            bevel_width_scale: self.bevel_width_scale,
+            refraction_depth_scale: self.refraction_depth_scale,
+            light_angle: self.light_angle,
+            light_intensity: self.light_intensity,
+            edge_strength: self.edge_strength,
+            rim_width: self.rim_width,
+            rim_falloff: self.rim_falloff,
+            opposite_light_strength: self.opposite_light_strength,
+            saturation: self.saturation,
+            tint_strength: self.tint_strength,
+            brightness: self.brightness,
+            opacity: self.opacity,
+            material_opacity: self.material_opacity,
+            mode: self.mode,
+            shaped_blur: self.shaped_blur,
+        }
+    }
+}
+
 /// A record the composer fingerprints whole: `repr(C)` and only 4-byte
 /// fields, so every byte is a field and none is padding.
 trait Words: Copy {}

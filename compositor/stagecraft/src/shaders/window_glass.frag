@@ -15,6 +15,9 @@ layout(set = 1, binding = 1) uniform sampler2D frost_texture;
 layout(location = 0) out vec4 frag_color;
 
 #include "window.glsl"
+// The material this fragment draws: set first in main.
+uint glass_index;
+#define GLASS glasses[glass_index]
 #include "glass_shading.glsl"
 
 // Inside the window's material bounds, when it has them (a popup's

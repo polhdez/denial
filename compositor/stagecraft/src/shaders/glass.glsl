@@ -73,6 +73,41 @@ struct Glass {
   uint pad4;
 };
 
+// What glass_shading.glsl reads of a material, as glass.frag takes it in
+// push constants (`record::GlassShading`): from a buffer, a uniform record
+// index still loads every field one at a time in the shader's preamble,
+// whose registers then bound the whole shader (two waves on an Adreno
+// 610). Names and meanings as in `Glass`.
+struct GlassShading {
+  vec4 shape;
+  vec4 radii;
+  vec4 frost;
+  vec4 frost_limits;
+  vec4 tint;
+  vec4 to_material0;
+  vec4 to_material1;
+  vec4 normal_transform;
+  vec4 overlay;
+  float thickness;
+  float refractive_index;
+  float dispersion;
+  float bevel_width_scale;
+  float refraction_depth_scale;
+  float light_angle;
+  float light_intensity;
+  float edge_strength;
+  float rim_width;
+  float rim_falloff;
+  float opposite_light_strength;
+  float saturation;
+  float tint_strength;
+  float brightness;
+  float opacity;
+  float material_opacity;
+  uint mode;
+  uint shaped_blur;
+};
+
 layout(std430, set = 0, binding = 1) restrict readonly buffer Glasses {
   Glass glasses[];
 };

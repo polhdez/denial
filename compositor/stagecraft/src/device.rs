@@ -137,6 +137,24 @@ const LAYERED_COMPONENTS: u32 = (20 + LAYERS as u32 * 3 + 1) * 4;
 /// Frost images are always this format; a blit converts from the target's.
 pub(super) const FROST_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// The glass program's push constants (`GlassPass` in glass.frag): its
+/// record, for the vertex stage and the clips, and its shading.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GlassPass {
+    record: u32,
+    _pad: [u32; 3],
+    shading: super::record::GlassShading,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassPass>() == 232);
+
+/// The largest push constants of any program: the glass program's.
+const PUSH_SIZE: usize = {
+    let (glass, blur) = (std::mem::size_of::<GlassPass>(), std::mem::size_of::<BlurPass>());
+    if glass > blur { glass } else { blur }
+};
+
 /// The blur pass's push constants (`Pass` in blur.frag).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -960,7 +978,7 @@ impl GpuInner {
             let sets = [self.draws_layout, self.image_layout];
             let constants = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .size(std::mem::size_of::<BlurPass>() as u32)];
+                .size(PUSH_SIZE as u32)];
             self.layout = d
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -1218,7 +1236,7 @@ impl GpuInner {
                 let sets = [self.draws_layout, ycbcr.image_layout];
                 let constants = [vk::PushConstantRange::default()
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .size(std::mem::size_of::<BlurPass>() as u32)];
+                    .size(PUSH_SIZE as u32)];
                 ycbcr.layout = d.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
                         .set_layouts(&sets)
@@ -3597,12 +3615,22 @@ impl Frame {
             };
             // The glass program's record index (glass.frag's `GlassPass`).
             let push_glass = |record: u32| {
+                let pass = GlassPass {
+                    record,
+                    _pad: [0; 3],
+                    shading: glasses[record as usize].shading(),
+                };
+                // SAFETY: a repr(C) struct of 4-byte fields, no padding.
+                let bytes = std::slice::from_raw_parts(
+                    (&raw const pass).cast::<u8>(),
+                    std::mem::size_of::<GlassPass>(),
+                );
                 d.cmd_push_constants(
                     command,
                     gpu.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &record.to_ne_bytes(),
+                    bytes,
                 );
             };
             // The frame's area in framebuffer pixels: x0, y0, x1, y1.

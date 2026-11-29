@@ -4,11 +4,10 @@
 // Copyright 2025 Tim Lehmann for whynotmake.it, used under the MIT License.
 // The including shader declares `frost_texture` and includes glass.glsl.
 
-// The material this fragment draws: set first in main.
-uint glass_index;
 // The surface's antialiased coverage where glass() last evaluated it.
 float glass_coverage = 0.0;
-#define GLASS glasses[glass_index]
+// The material's fields: the includer defines GLASS as its record, or as
+// its GlassShading.
 
 vec4 sampleFrost(vec2 target) {
   const vec2 uv = (target - GLASS.frost.xy) / (GLASS.frost.zw - GLASS.frost.xy);
