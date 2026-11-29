@@ -51,6 +51,13 @@ void main() {
     frag_color = graded(texture(surface_texture, clamp(uv, limits.xy, limits.zw))) * alpha;
     return;
   }
+  if (!HAS(FEATURE_EDGE)) {
+    // Past the window's corners and antialiased edges
+    // (`record::Draw::interior`) both coverages are whole and the frame
+    // does not show: what follows reduces to the surface.
+    frag_color = windowSurface(uv, 1.0) * params.y * clip;
+    return;
+  }
   float outer;
   float inner;
   windowCoverage(v_local, outer, inner);

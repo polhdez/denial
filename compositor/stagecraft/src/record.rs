@@ -34,7 +34,9 @@ pub(super) const FEATURE_GLASS: u32 = 1 << 8;
 pub(super) const FEATURE_DISPERSION: u32 = 1 << 9;
 pub(super) const FEATURE_SHAPED: u32 = 1 << 10;
 pub(super) const FEATURE_OVERLAY: u32 = 1 << 11;
-pub(super) const FEATURE_INTERIOR: u32 = 1 << 12;
+/// A draw's edges; cleared for a pipeline that draws only an interior
+/// (`Glass::interior`, `Draw::interior`).
+pub(super) const FEATURE_EDGE: u32 = 1 << 12;
 /// Every feature: the programs as they are unspecialized.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -307,7 +309,7 @@ impl Draw {
     pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
         let [kind, clip_count, edge, _] = self.flags;
         let window = kind != KIND_SLICE && kind != KIND_TEXTURE;
-        let mut features = if window { FEATURE_WINDOW } else { FEATURE_SLICE };
+        let mut features = FEATURE_EDGE | if window { FEATURE_WINDOW } else { FEATURE_SLICE };
         features |= clip_features(clips, self.clip_first, clip_count);
         // The shaders' own comparisons, so NaN agrees: it grades through
         // the look and has no strip.
@@ -340,6 +342,81 @@ impl Draw {
             && x[0] != 0.0
             && y[1] != 0.0;
         flat.then(|| self.target_rect(self.quad, size)).flatten()
+    }
+
+    /// Whether the draw's quad holds every pixel of `area` (target pixels:
+    /// left, top, right, bottom): drawn first and alone, it then writes
+    /// each of them, as the shaders never discard.
+    pub(super) fn covers(&self, area: [i32; 4], size: (u32, u32)) -> bool {
+        let [x, y, _] = self.ndc;
+        let upright = (x[1] == 0.0 && y[0] == 0.0) || (x[0] == 0.0 && y[1] == 0.0);
+        if !upright || self.hidden() {
+            return false;
+        }
+        self.target_rect(self.quad, size).is_some_and(|[l, t, r, b]| {
+            l <= area[0] as f32 && t <= area[1] as f32 && r >= area[2] as f32 && b >= area[3] as f32
+        })
+    }
+
+    /// Where a window draw is whole, drawn without `FEATURE_EDGE`: up to
+    /// three disjoint whole-pixel rectangles (target pixels: left, top,
+    /// right, bottom), a cross past its rounded corners and a pixel inside
+    /// its antialiased edges. There both of windowCoverage's coverages are 1
+    /// and the frame does not show, so the window is its surface. None
+    /// unless the window maps onto the target by scale and translation.
+    pub(super) fn interior(&self, size: (u32, u32)) -> Option<Vec<[i32; 4]>> {
+        let [x, y, w] = self.ndc;
+        if self.kind() != KIND_WINDOW
+            || self.hidden()
+            || !self.params[0].is_finite()
+            || x[1] != 0.0
+            || y[0] != 0.0
+            || w[0] != 0.0
+            || w[1] != 0.0
+            || w[2] <= 0.0
+        {
+            return None;
+        }
+        // Target pixels per local unit on each axis.
+        let sx = (x[0] / w[2]).abs() * size.0 as f32 * 0.5;
+        let sy = (y[1] / w[2]).abs() * size.1 as f32 * 0.5;
+        if !(sx > 0.0 && sy > 0.0) {
+            return None;
+        }
+        // Within both the window and its content: each rounded rectangle
+        // has at most the window's radius (the content's is smaller).
+        let [wl, wt, wr, wb] = self.window;
+        let [cl, ct, cr, cb] = self.content;
+        let [l, t, r, b] = [wl.max(cl), wt.max(ct), wr.min(cr), wb.min(cb)];
+        // Coverage is clamp(0.5 - d / localPixel), and localPixel,
+        // sqrt(1 / (sx sy)), is at most `m`: a signed distance at or below
+        // -m covers wholly. Where a point is past the corners on one axis,
+        // the distance is to the nearest side on the other.
+        let m = 1.0 / sx.min(sy);
+        let inset = self.params[0].max(0.0) + m;
+        let whole = |[l, t, r, b]: [f32; 4]| -> Option<[i32; 4]> {
+            if !(r > l && b > t) {
+                return None;
+            }
+            let [l, t, r, b] = self.target_rect([l, t, r, b], size)?;
+            let pixels = [l.ceil(), t.ceil(), r.floor(), b.floor()];
+            let fits = pixels.iter().all(|v| v.abs() < 1.0e7)
+                && pixels[2] > pixels[0]
+                && pixels[3] > pixels[1];
+            fits.then(|| pixels.map(|v| v as i32))
+        };
+        // The full height between the corners, then the middle rows beside
+        // it, which share its pixel edges.
+        let column = whole([l + inset, t + m, r - inset, b - m])?;
+        let mut pieces = vec![column];
+        if let Some(middle) = whole([l + m, t + inset, r - m, b - inset]) {
+            let beside = [
+                [middle[0], middle[1], column[0], middle[3]],
+                [column[2], middle[1], middle[2], middle[3]],
+            ];
+            pieces.extend(beside.into_iter().filter(|[l, t, r, b]| r > l && b > t));
+        }
+        Some(pieces)
     }
 
     /// This draw limited to `rect`, target pixels within `flat_rect`: the
@@ -406,6 +483,36 @@ pub(super) fn pixels_intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
         a[2].min(b[2]),
         a[3].min(b[3]),
     ]
+}
+
+/// The pixels of `area` outside every one of `holes` (which must not
+/// overlap each other), as disjoint rectangles.
+pub(super) fn pixels_outside(area: [i32; 4], holes: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    let mut rest = vec![area];
+    for &[hl, ht, hr, hb] in holes {
+        let mut next = Vec::with_capacity(rest.len() + 3);
+        for [l, t, r, b] in rest {
+            if hl >= r || hr <= l || ht >= b || hb <= t {
+                next.push([l, t, r, b]);
+                continue;
+            }
+            if ht > t {
+                next.push([l, t, r, ht]);
+            }
+            if hb < b {
+                next.push([l, hb, r, b]);
+            }
+            let (top, bottom) = (t.max(ht), b.min(hb));
+            if hl > l {
+                next.push([l, top, hl, bottom]);
+            }
+            if hr < r {
+                next.push([hr, top, r, bottom]);
+            }
+        }
+        rest = next;
+    }
+    rest
 }
 
 /// Whether `outer` holds every pixel of `inner`.
@@ -1353,7 +1460,7 @@ impl Glass {
     /// (`FEATURE_*`), tested as they test them: a glass surface, its
     /// dispersion, a turned blur, an overlay, and its clips in `clips`.
     pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
-        let mut features = clip_features(clips, self.clip_first, self.clip_count);
+        let mut features = FEATURE_EDGE | clip_features(clips, self.clip_first, self.clip_count);
         if self.mode == MODE_GLASS {
             features |= FEATURE_GLASS;
         }
@@ -1370,7 +1477,7 @@ impl Glass {
     }
 
     /// The whole target pixels (left, top, right, bottom) where a glass
-    /// surface is flat and fully covered, for `FEATURE_INTERIOR`: a signed
+    /// surface is flat and fully covered, drawn without `FEATURE_EDGE`: a signed
     /// distance at or below -max(bevel, 2) in its frame. Inset by the
     /// largest corner radius too, a rounded rectangle's distance there is
     /// the distance to its nearest side. None for a blur, or a surface
@@ -2553,6 +2660,161 @@ pub(super) mod tests {
         .unwrap()
         .glass;
         assert_eq!(blur.interior(), None);
+    }
+
+    /// window.glsl's roundedCoverage at `position`, `pixel` local units per
+    /// target pixel (its localPixel).
+    fn rounded_coverage(position: [f32; 2], bounds: [f32; 4], radius: f32, pixel: f32) -> f32 {
+        let half = [
+            ((bounds[2] - bounds[0]) * 0.5).max(0.0),
+            ((bounds[3] - bounds[1]) * 0.5).max(0.0),
+        ];
+        let radius = radius.clamp(0.0, half[0].min(half[1]));
+        let centre = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+        let q = [
+            (position[0] - centre[0]).abs() - half[0] + radius,
+            (position[1] - centre[1]).abs() - half[1] + radius,
+        ];
+        let outside = [q[0].max(0.0), q[1].max(0.0)];
+        let distance = q[0].max(q[1]).min(0.0)
+            + (outside[0] * outside[0] + outside[1] * outside[1]).sqrt()
+            - radius;
+        (0.5 - distance / pixel).clamp(0.0, 1.0)
+    }
+
+    /// Every pixel of a window's interior is whole in both of
+    /// windowCoverage's coverages, upright or flipped, scaled, with a
+    /// content inset; its pieces do not overlap, and leave only the corners
+    /// and a pixel along the edges.
+    #[test]
+    fn a_window_interior_is_whole() {
+        let (width, height) = (256u32, 128u32);
+        let window = Rect {
+            left: 40.5,
+            top: 20.25,
+            right: 216.0,
+            bottom: 108.0,
+        };
+        let content = Rect {
+            left: 44.5,
+            top: 30.25,
+            right: 212.0,
+            bottom: 104.0,
+        };
+        for (radius, scale, flipped) in [
+            (0.0, 1.0, false),
+            (24.0, 1.0, false),
+            (24.0, 1.0, true),
+            (12.0, 0.75, false),
+            (12.0, 1.1, true),
+        ] {
+            let style = WindowStyle {
+                bounds: window,
+                content_bounds: content,
+                material_bounds: None,
+                radius,
+                frame_color: 0xff00_00ff,
+                direct_texture: true,
+            };
+            let scaled = Matrix3([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 1.0]);
+            let target_from_scene = if flipped {
+                flip(height).then(&scaled)
+            } else {
+                scaled
+            };
+            let ndc = ndc_from_target(width, height).then(&target_from_scene);
+            let draw = super::window(
+                &plain_local(),
+                ClipSpan::default(),
+                &ndc,
+                &style,
+                &Matrix3::IDENTITY,
+                1.0,
+                None,
+            )
+            .unwrap();
+            let pieces = draw
+                .interior((width, height))
+                .unwrap_or_else(|| panic!("radius {radius} scale {scale}: no interior"));
+            let [x, y, w] = draw.ndc;
+            let local = |[px, py]: [f32; 2]| {
+                [
+                    ((px / width as f32 * 2.0 - 1.0) * w[2] - x[2]) / x[0],
+                    ((1.0 - py / height as f32 * 2.0) * w[2] - y[2]) / y[1],
+                ]
+            };
+            let sx = (x[0] / w[2]).abs() * width as f32 * 0.5;
+            let sy = (y[1] / w[2]).abs() * height as f32 * 0.5;
+            let pixel = 1.0 / (sx * sy).sqrt();
+            let inset = (draw.content[0] - draw.window[0]).max(0.0);
+            let mut covered = vec![false; (width * height) as usize];
+            for &[left, top, right, bottom] in &pieces {
+                for py in top..bottom {
+                    for px in left..right {
+                        let at = local([px as f32 + 0.5, py as f32 + 0.5]);
+                        let outer = rounded_coverage(at, draw.window, radius, pixel);
+                        let inner =
+                            rounded_coverage(at, draw.content, (radius - inset).max(0.0), pixel);
+                        assert!(
+                            outer == 1.0 && inner == 1.0,
+                            "radius {radius} scale {scale} flipped {flipped}: \
+                             {px},{py} covers {outer} {inner}"
+                        );
+                        let index = (py as u32 * width + px as u32) as usize;
+                        assert!(!covered[index], "{px},{py} in two pieces");
+                        covered[index] = true;
+                    }
+                }
+            }
+            // All but the corners and a pixel along each edge.
+            let whole = covered.iter().filter(|&&c| c).count() as f32;
+            let content = (212.0 - 44.5) * (104.0 - 30.25) * scale * scale;
+            let corners = 4.0 * (radius * scale + 2.0) * (radius * scale + 2.0);
+            let edges = 2.0 * 2.0 * (212.0 - 44.5 + 104.0 - 30.25) * scale;
+            assert!(
+                whole >= content - corners - edges,
+                "radius {radius} scale {scale}: {whole} of {content}"
+            );
+        }
+        // A corner radius past the window's size leaves no interior.
+        let style = WindowStyle {
+            bounds: window,
+            content_bounds: content,
+            material_bounds: None,
+            radius: 120.0,
+            frame_color: 0,
+            direct_texture: true,
+        };
+        let round = super::window(
+            &plain_local(),
+            ClipSpan::default(),
+            &ndc_from_target(width, height),
+            &style,
+            &Matrix3::IDENTITY,
+            1.0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(round.interior((width, height)), None);
+    }
+
+    #[test]
+    fn pixels_outside_tile_the_rest_once() {
+        let area = [0, 0, 20, 10];
+        let holes = [[5, 1, 15, 9], [1, 3, 5, 7], [15, 3, 19, 7]];
+        let rest = super::pixels_outside(area, &holes);
+        let mut count = [[0u8; 20]; 10];
+        for [l, t, r, b] in rest.iter().copied().chain(holes) {
+            for y in t..b {
+                for x in l..r {
+                    count[y as usize][x as usize] += 1;
+                }
+            }
+        }
+        assert!(count.iter().flatten().all(|&c| c == 1), "{count:?}");
+        assert_eq!(rest.len(), 8);
+        // A hole past the area leaves it whole.
+        assert_eq!(super::pixels_outside(area, &[[30, 0, 40, 5]]), vec![area]);
     }
 
     #[test]

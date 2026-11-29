@@ -33,10 +33,13 @@ layout(constant_id = 0) const uint kFeatures = 0xffffffffu;
 #define FEATURE_SHAPED 1024u
 // and frozen glass's overlay.
 #define FEATURE_OVERLAY 2048u
-// Only the surface's interior, where it is flat and fully covered
-// (`record::Glass::interior`): the glass is its frost, tinted, without the
-// bevel, refraction and rim that need most of its registers.
-#define FEATURE_INTERIOR 4096u
+// A draw's edges: for glass, its bevel, refraction and rim, which need most
+// of its registers; for a window, its rounded, antialiased coverage and its
+// frame. Cleared, a pipeline draws only an interior, where these do not
+// show: a glass surface's flat, fully covered middle, as its tinted frost
+// (`record::Glass::interior`), or a window's surface past its corners and
+// antialiased edges (`record::Draw::interior`).
+#define FEATURE_EDGE 4096u
 
 #define HAS(feature) ((kFeatures & (feature)) != 0u)
 #endif

@@ -7,7 +7,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use denial_flutter_engine::scene::{EntryLocal, Material, Matrix3, Rect, Sampling, SliceBlit};
+use denial_flutter_engine::scene::{
+    EntryLocal, Material, Matrix3, Rect, Sampling, SliceBlit, WindowStyle,
+};
 use smithay::backend::allocator::dmabuf::AsDmabuf;
 use smithay::backend::allocator::gbm::{GbmBuffer, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
@@ -1279,6 +1281,154 @@ fn window_client_is_graded_through_its_look() {
         graded[0].abs_diff(64) <= 2 && graded[1].abs_diff(128) <= 2 && graded[2].abs_diff(128) <= 2,
         "inverted at half alpha: {graded:?}"
     );
+}
+
+/// A large window draws its interior apart from its corners and edges, and
+/// a frame's first draw that covers the area writes over an uncleared
+/// target: each leaves the pixels one blended draw over the cleared target
+/// does, upright or flipped, for the whole target or part of it.
+#[test]
+#[ignore = "needs a GPU"]
+fn pieces_and_replacing_draws_match_one_draw() {
+    let rig = rig(2, false);
+    let client = Arc::clone(&rig.slices[1].1);
+    let window = Rect {
+        left: 8.5,
+        top: 6.25,
+        right: 247.0,
+        bottom: 121.0,
+    };
+    let content = Rect {
+        left: 12.5,
+        top: 16.25,
+        right: 243.0,
+        bottom: 117.0,
+    };
+    let style = WindowStyle {
+        bounds: window,
+        content_bounds: content,
+        material_bounds: None,
+        radius: 20.0,
+        frame_color: 0xc0ff_8040,
+        direct_texture: true,
+    };
+    let placement = record::Placement::new(content, client.size, None).expect("placement");
+    let local = EntryLocal {
+        opacity: 0.9,
+        ..record::tests::plain_local()
+    };
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    for flipped in [false, true] {
+        let ndc = if flipped {
+            record::ndc_from_target(W, H).then(&record::tests::flip(H))
+        } else {
+            record::ndc_from_target(W, H)
+        };
+        let window_draw = record::window(
+            &local,
+            ClipSpan::default(),
+            &ndc,
+            &style,
+            &Matrix3::IDENTITY,
+            0.8,
+            Some((&placement, client.size)),
+        )
+        .expect("window draw");
+        let whole = [0.0, 0.0, f64::from(W), f64::from(H)];
+        let background = record::slice_blit(
+            &SliceBlit {
+                source: whole,
+                destination: whole,
+            },
+            rig.slices[0].1.size,
+            false,
+            &ndc,
+        );
+        // A hidden draw first in a batch keeps the target cleared; one
+        // after the window keeps it a single draw.
+        let mut render = |replace: bool, split: bool, area: [i32; 4]| {
+            let mut draws = Vec::new();
+            if !replace {
+                draws.push(record::Draw::default());
+            }
+            draws.push(background);
+            let mut steps = vec![Step::Draws(Batch {
+                image: Arc::clone(&rig.slices[0].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: true,
+                first: 0,
+                count: draws.len() as u32,
+                content: 0,
+                damage_tracked: false,
+                layers: None,
+            })];
+            let index = draws.len() as u32;
+            draws.push(window_draw);
+            if !split {
+                draws.push(record::Draw::default());
+            }
+            steps.push(Step::Draws(Batch {
+                image: Arc::clone(&client),
+                look: Arc::clone(&rig.no_look),
+                nearest: false,
+                first: index,
+                count: draws.len() as u32 - index,
+                content: 0,
+                damage_tracked: false,
+                layers: None,
+            }));
+            submit_area_and_wait(&rig, &mut frame, &draws, &[], &steps, area);
+            snapshot(&rig.target_buffer)
+        };
+        // Through the window's interior and its left corners and edge.
+        let part = [16, 4, 200, 124];
+        for area in [[0, 0, W as i32, H as i32], part] {
+            let inside: i32 = window_draw
+                .interior((W, H))
+                .expect("a window interior")
+                .iter()
+                .map(|&rect| record::pixels_intersect(rect, area))
+                .filter(|[l, t, r, b]| r > l && b > t)
+                .map(|[l, t, r, b]| (r - l) * (b - t))
+                .sum();
+            assert!(inside >= super::device::WINDOW_PIECES_MIN, "{area:?}: {inside}");
+        }
+        // The reference: one draw each over the cleared target.
+        let reference = render(false, false, WHOLE);
+        let reference_part = render(false, false, part);
+        for (replace, split) in [(true, false), (false, true), (true, true)] {
+            for (area, expected) in [(WHOLE, &reference), (part, &reference_part)] {
+                // The same pixels outside a part as for the reference.
+                if area == part {
+                    render(false, false, WHOLE);
+                }
+                let got = render(replace, split, area);
+                let differ: Vec<(usize, [u8; 4], [u8; 4])> = got
+                    .iter()
+                    .zip(expected.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(i, (a, b))| (i, *a, *b))
+                    .collect();
+                let worst = differ
+                    .iter()
+                    .flat_map(|(_, a, b)| (0..4).map(move |c| a[c].abs_diff(b[c])))
+                    .max()
+                    .unwrap_or(0);
+                eprintln!(
+                    "flipped {flipped} replace {replace} split {split} area {area:?}: \
+                     {} pixels differ, by at most {worst}",
+                    differ.len()
+                );
+                assert!(
+                    worst <= 1,
+                    "flipped {flipped} replace {replace} split {split} area {area:?}: \
+                     first {:?} (pixel, got, expected)",
+                    differ.first().map(|(i, a, b)| ((*i as u32 % W, *i as u32 / W), *a, *b))
+                );
+            }
+        }
+    }
 }
 
 /// A slice drawn through twelve nested clips, which no longer fit in a draw
@@ -2788,4 +2938,410 @@ fn pipeline_build_times() {
         }
     }
     println!("all pipelines: {:.1} ms", total.as_secs_f64() * 1e3);
+}
+
+/// The hawao's panel: deniald composes XR30 targets from ABGR8888 slices and
+/// clients, all UBWC-compressed.
+const PHONE: (u32, u32) = (1080, 2400);
+
+fn ubwc() -> Modifier {
+    Modifier::from(0x0500_0000_0000_0001)
+}
+
+fn phone_buffer(
+    gbm: &GbmDevice<DrmDeviceFd>,
+    size: (u32, u32),
+    fourcc: Fourcc,
+    modifier: Modifier,
+) -> GbmBuffer {
+    let bo = gbm
+        .create_buffer_object_with_modifiers::<()>(size.0, size.1, fourcc, [modifier].into_iter())
+        .unwrap_or_else(|error| panic!("{fourcc:?} {modifier:?} {size:?}: {error}"));
+    GbmBuffer::from_bo(bo, false)
+}
+
+/// Draws `steps` into `target` once and waits.
+fn draw_once(
+    gpu: &Gpu,
+    target: &Arc<Image>,
+    draws: &[record::Draw],
+    glasses: &[record::Glass],
+    steps: &[Step],
+) {
+    let mut frame = Frame::new(gpu).expect("frame");
+    let done = frame
+        .submit(1, target, draws, glasses, &[], &[], &[], steps, &[], WHOLE, None, None)
+        .expect("submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    while !frame.idle() {
+        std::thread::yield_now();
+    }
+}
+
+/// A `size` ABGR8888 buffer with `modifier` holding premultiplied `color`,
+/// drawn by the GPU from a linear copy: a compressed buffer then holds what
+/// a client would have rendered, compressed as the GPU compresses it.
+fn painted(
+    gpu: &Gpu,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    no_look: &Arc<Image>,
+    size: (u32, u32),
+    modifier: Modifier,
+    color: impl Fn(u32, u32) -> [u8; 4],
+) -> (GbmBuffer, Arc<Image>) {
+    let mut linear = phone_buffer(gbm, size, Fourcc::Abgr8888, Modifier::Linear);
+    linear
+        .map_mut(0, 0, size.0, size.1, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let at = y as usize * stride + x as usize * 4;
+                    bytes[at..at + 4].copy_from_slice(&color(x, y));
+                }
+            }
+        })
+        .expect("map linear source");
+    let source = gpu
+        .import(&linear.export().unwrap(), Usage::Sampled)
+        .expect("linear source");
+    let buffer = phone_buffer(gbm, size, Fourcc::Abgr8888, modifier);
+    let dmabuf = buffer.export().unwrap();
+    let rect = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
+    let draws = [record::slice_blit(
+        &SliceBlit {
+            source: rect,
+            destination: rect,
+        },
+        source.size,
+        false,
+        &record::ndc_from_target(size.0, size.1),
+    )];
+    let steps = [Step::Draws(Batch {
+        image: Arc::clone(&source),
+        look: Arc::clone(no_look),
+        nearest: true,
+        first: 0,
+        count: 1,
+        content: 0,
+        damage_tracked: false,
+        layers: None,
+    })];
+    let target = gpu.import(&dmabuf, Usage::Target).expect("paint target");
+    draw_once(gpu, &target, &draws, &[], &steps);
+    drop(target);
+    let image = gpu.import(&dmabuf, Usage::Sampled).expect("painted image");
+    (buffer, image)
+}
+
+/// A cheap per-pixel hash: 0..=255.
+fn noise(x: u32, y: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    (h ^ (h >> 12)) & 0xff
+}
+
+/// A photo-like wallpaper: gradients with grain, which compresses poorly.
+fn wallpaper(x: u32, y: u32) -> [u8; 4] {
+    let grain = noise(x, y) / 16;
+    [
+        (40 + x * 120 / PHONE.0 + grain) as u8,
+        (60 + y * 100 / PHONE.1 + grain) as u8,
+        (120 + grain) as u8,
+        255,
+    ]
+}
+
+/// A translucent app as Glass mode draws it, premultiplied: smoke glass
+/// backing, rows of deeper islands, and lines of opaque text on them.
+fn glass_app(x: u32, y: u32) -> [u8; 4] {
+    let row = y % 220;
+    let island = (48..1032).contains(&x) && (20..200).contains(&row);
+    let text = island
+        && ((60..96).contains(&row) || (124..148).contains(&row))
+        && (96..(96 + 520 + (y / 220 % 3) * 140)).contains(&x)
+        && noise(x / 3, y / 3) < 90;
+    if text {
+        [235, 235, 240, 255]
+    } else if island {
+        [28, 28, 32, 179]
+    } else {
+        [9, 9, 11, 115]
+    }
+}
+
+/// The same app opaque, as with transparency off.
+fn opaque_app(x: u32, y: u32) -> [u8; 4] {
+    let [r, g, b, a] = glass_app(x, y);
+    let over = |c: u8| (u32::from(c) + (255 - u32::from(a)) * 18 / 255) as u8;
+    [over(r), over(g), over(b), 255]
+}
+
+/// The status bar over an app: transparent but for its icons and clock.
+fn status_bar(x: u32, y: u32) -> [u8; 4] {
+    let icon = (30..70).contains(&y) && (x < 200 || x > 820) && noise(x / 4, y / 4) < 110;
+    if icon { [255, 255, 255, 255] } else { [0, 0, 0, 0] }
+}
+
+/// The glass under an app as the shell's defaults make it, in physical
+/// pixels at the panel's 2.75 device pixel ratio: 30 thick, refraction 0.4,
+/// the default lighting, blurred at 15.9.
+fn phone_glass(bounds: Rect, radius: f32) -> Material {
+    let dpr = 2.75;
+    Material {
+        glass: Some(denial_flutter_engine::scene::Glass {
+            shape: bounds,
+            radii: [[radius; 2]; 4],
+            thickness: 30.0 * dpr,
+            refraction: 0.4,
+            dispersion: 0.0,
+            saturation: 1.0,
+            tint: 0xff20_2024,
+            tint_strength: 0.0,
+            brightness: 0.0,
+            light_angle: 50.0_f32.to_radians(),
+            light_intensity: 1.0,
+            edge_strength: 1.0,
+            bevel_width_scale: 1.0,
+            refraction_depth_scale: 1.1,
+            rim_width: 1.0,
+            rim_falloff: 1.1,
+            opposite_light_strength: 0.8,
+        }),
+        sigma: [15.9 * dpr; 2],
+        blend_mode: denial_flutter_engine::scene::BLEND_SRC_OVER,
+        bounds,
+        content_clip: None,
+        backdrop_token: Some(1),
+        alpha_threshold: 0.0,
+        frozen: None,
+    }
+}
+
+/// Submits `steps` in a loop, two frames in flight, and prints the GPU time
+/// per frame and its parts (needs DENIAL_COMPOSER_GPU_TIMING).
+fn bench(
+    label: &str,
+    frames: &mut [Frame; 2],
+    target: &Arc<Image>,
+    draws: &[record::Draw],
+    glasses: &[record::Glass],
+    steps: &[Step],
+) {
+    const WARM: usize = 30;
+    const MEASURED: usize = 300;
+    eprintln!("=== {label}");
+    let run = |frames: &mut [Frame; 2], count: usize, serial: &mut u64| {
+        for iteration in 0..count {
+            let frame = &mut frames[iteration % 2];
+            while !frame.idle() {
+                std::thread::yield_now();
+            }
+            *serial += 1;
+            drop(
+                frame
+                    .submit(*serial, target, draws, glasses, &[], &[], &[], steps, &[], WHOLE, None, None)
+                    .expect("submit"),
+            );
+        }
+        for frame in frames.iter_mut() {
+            while !frame.idle() {
+                std::thread::yield_now();
+            }
+        }
+    };
+    let mut serial = 0;
+    run(frames, WARM, &mut serial);
+    device::take_gpu_timing();
+    let started = Instant::now();
+    run(frames, MEASURED, &mut serial);
+    let wall = started.elapsed().as_secs_f64() * 1e3 / MEASURED as f64;
+    let (submissions, total, parts) = device::take_gpu_timing();
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|(name, us, count)| format!("{name}={:.2}ms/{count:.1}", us / 1e3))
+        .collect();
+    println!(
+        "{label}: GPU {:.2} ms/frame ({submissions} timed), wall {wall:.2} ms/frame | {}",
+        total / 1e3,
+        parts.join(" ")
+    );
+}
+
+/// GPU time of the frames the hawao composes most, on its own buffers:
+/// the shell alone, an opaque app, and a translucent app over real glass
+/// and over blur. Prints; asserts nothing. Run on the phone with
+/// DENIAL_COMPOSER_GPU_TIMING=1 and the GPU clock pinned.
+#[test]
+#[ignore = "needs a GPU; a benchmark"]
+fn phone_frame_timing() {
+    use denial_flutter_engine::scene::WindowStyle;
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let no_look = gpu.look_image(1, &[0.0, 0.0, 0.0, 1.0]).expect("look stand-in");
+    let modifier = match std::env::var("DENIAL_BENCH_LINEAR") {
+        Ok(_) => Modifier::Linear,
+        Err(_) => ubwc(),
+    };
+    let target_buffer = phone_buffer(&gbm, PHONE, Fourcc::Xrgb2101010, modifier);
+    let target = gpu
+        .import(&target_buffer.export().unwrap(), Usage::Target)
+        .expect("target");
+    let (_w, back) = painted(&gpu, &gbm, &no_look, PHONE, modifier, wallpaper);
+    let (_g, glassy) = painted(&gpu, &gbm, &no_look, PHONE, modifier, glass_app);
+    let (_o, opaque) = painted(&gpu, &gbm, &no_look, PHONE, modifier, opaque_app);
+    let bar_size = (PHONE.0, 110);
+    let (_s, bar) = painted(&gpu, &gbm, &no_look, bar_size, modifier, status_bar);
+
+    let ndc = record::ndc_from_target(PHONE.0, PHONE.1);
+    let whole = [0.0, 0.0, f64::from(PHONE.0), f64::from(PHONE.1)];
+    let slice = |image: &Arc<Image>, rect: [f64; 4]| {
+        record::slice_blit(
+            &SliceBlit {
+                source: [0.0, 0.0, rect[2] - rect[0], rect[3] - rect[1]],
+                destination: rect,
+            },
+            image.size,
+            false,
+            &ndc,
+        )
+    };
+    let batch = |image: &Arc<Image>, first: u32| {
+        Step::Draws(Batch {
+            image: Arc::clone(image),
+            look: Arc::clone(&no_look),
+            nearest: true,
+            first,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        })
+    };
+    let bounds = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: PHONE.0 as f32,
+        bottom: PHONE.1 as f32,
+    };
+    // The shell's window corners at 24 logical pixels.
+    let radius = 24.0 * 2.75;
+    let local = record::tests::plain_local();
+    let window = |client: &Arc<Image>| {
+        let style = WindowStyle {
+            bounds,
+            content_bounds: bounds,
+            material_bounds: None,
+            radius,
+            frame_color: 0,
+            direct_texture: true,
+        };
+        let placement = record::Placement::new(bounds, client.size, None).expect("placement");
+        record::window(
+            &local,
+            ClipSpan::default(),
+            &ndc,
+            &style,
+            &Matrix3::IDENTITY,
+            1.0,
+            Some((&placement, client.size)),
+        )
+        .expect("window draw")
+    };
+    let bar_rect = [0.0, 0.0, f64::from(PHONE.0), 110.0];
+    let mut frames = [Frame::new(&gpu).unwrap(), Frame::new(&gpu).unwrap()];
+
+    bench(
+        "shell",
+        &mut frames,
+        &target,
+        &[slice(&back, whole)],
+        &[],
+        &[batch(&back, 0)],
+    );
+    bench(
+        "opaque app",
+        &mut frames,
+        &target,
+        &[window(&opaque), slice(&bar, bar_rect)],
+        &[],
+        &[batch(&opaque, 0), batch(&bar, 1)],
+    );
+    for (label, glass) in [("app over glass", true), ("app over blur", false)] {
+        let mut material = phone_glass(bounds, radius);
+        if !glass {
+            material.glass = None;
+        }
+        let under = record::material(&material, &local, ClipSpan::default(), &Matrix3::IDENTITY, PHONE)
+            .expect("supported material")
+            .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, under.plan).expect("frost"));
+        let draws = [slice(&back, whole), window(&glassy), slice(&bar, bar_rect)];
+        let glasses = [under.glass];
+        eprintln!(
+            "{label}: features slice {:#x} glass {:#x} interior {:?} window {:#x}",
+            draws[0].features(&[]),
+            glasses[0].features(&[]),
+            glasses[0].interior(),
+            draws[1].features(&[]),
+        );
+        let steps = [
+            batch(&back, 0),
+            Step::Material(MaterialStep {
+                record: 0,
+                plan: under.plan,
+                frost: Some(frost),
+                fresh: true,
+                below: 0,
+                made: 0,
+                frozen: None,
+                window: None,
+            }),
+            batch(&glassy, 1),
+            batch(&bar, 2),
+        ];
+        bench(label, &mut frames, &target, &draws, &glasses, &steps);
+    }
+}
+
+/// Compiles the composer's main pipeline variants one at a time, each after
+/// a marker line, for the driver's statistics: run with
+/// IR3_SHADER_DEBUG=disasm and MESA_SHADER_CACHE_DISABLE=true on Turnip.
+#[test]
+#[ignore = "needs a GPU; prints driver statistics"]
+fn shader_variant_statistics() {
+    use super::device::Program;
+    use super::record::{
+        FEATURE_DISPERSION, FEATURE_EDGE, FEATURE_GLASS, FEATURE_SLICE, FEATURE_WINDOW,
+    };
+    let rig = rig(1, false);
+    let format = ash::vk::Format::A2R10G10B10_UNORM_PACK32;
+    let image = &rig.slices[0].1;
+    let variants = [
+        ("glass edge", Program::Glass, FEATURE_EDGE | FEATURE_GLASS),
+        (
+            "glass edge dispersion",
+            Program::Glass,
+            FEATURE_EDGE | FEATURE_GLASS | FEATURE_DISPERSION,
+        ),
+        ("glass interior", Program::Glass, FEATURE_GLASS),
+        ("blur", Program::Glass, FEATURE_EDGE),
+        ("slice", Program::Compose, FEATURE_EDGE | FEATURE_SLICE),
+        ("window edge", Program::Compose, FEATURE_EDGE | FEATURE_WINDOW),
+        ("window interior", Program::Compose, FEATURE_WINDOW),
+    ];
+    for (name, program, features) in variants {
+        eprintln!("=== variant {name} {features:#x}");
+        let made = if program == Program::Compose {
+            rig.gpu.0.pipeline_with(program, format, image, features)
+        } else {
+            rig.gpu.0.pipeline_specialized(program, format, features)
+        };
+        made.expect("pipeline");
+        eprintln!("=== end {name}");
+    }
 }

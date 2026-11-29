@@ -24,7 +24,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FEATURE_INTERIOR, FEATURES_ALL, FrostPlan, Glass};
+use super::record::{self, ClipRecord, Draw, FEATURE_EDGE, FEATURES_ALL, FrostPlan, Glass};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -423,6 +423,10 @@ struct ModifierSupport {
     features: vk::FormatFeatureFlags,
 }
 
+/// The fewest interior pixels for which a window draws in pieces: not worth
+/// eleven draws for a small one.
+pub(super) const WINDOW_PIECES_MIN: i32 = 128 * 128;
+
 pub(super) struct GpuInner {
     vulkan: DrmInstance,
     physical: vk::PhysicalDevice,
@@ -441,6 +445,15 @@ pub(super) struct GpuInner {
     /// Nanoseconds per timestamp tick, when `DENIAL_COMPOSER_GPU_TIMING`
     /// asks for GPU timing (a diagnostic; `gpu_timing`).
     timing: Option<f32>,
+    /// How a frame's command buffer begins. On Turnip it may be used
+    /// simultaneously (it never is), which keeps its render passes out of
+    /// GMEM: Turnip's autotuner tiles a pass of five or more draws when it
+    /// estimates that cheaper, but the composer's few blended full-screen
+    /// layers over a compressed target cost more tiled. On an Adreno 610 at
+    /// 1080x2400, tiling was 0.8-3.6 ms slower in every frame measured
+    /// (gpu_test::phone_frame_timing), and Turnip keeps simultaneous-use
+    /// buffers in system memory without other changes there.
+    frame_usage: vk::CommandBufferUsageFlags,
     memory_fd: ash::khr::external_memory_fd::Device,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
     pub(super) push: ash::khr::push_descriptor::Device,
@@ -456,10 +469,10 @@ pub(super) struct GpuInner {
     pub(super) samplers: [vk::Sampler; 2],
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
-    /// By program, target format and pipeline layout (the shared one, or a
-    /// YCbCr conversion's).
-    /// By program, target format, layout and feature set (`record::FEATURE_*`).
-    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout, u32), vk::Pipeline>>,
+    /// By program, target format, pipeline layout (the shared one, or a
+    /// YCbCr conversion's), feature set (`record::FEATURE_*`) and whether it
+    /// replaces rather than blends (`pipeline_replacing`).
+    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout, u32, bool), vk::Pipeline>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
@@ -784,6 +797,20 @@ impl Gpu {
                 instance.get_physical_device_properties(physical).limits,
             )
         };
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        // SAFETY: a valid physical device; the driver properties are core
+        // in Vulkan 1.2.
+        unsafe {
+            instance.get_physical_device_properties2(
+                physical,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut driver),
+            );
+        }
+        let frame_usage = if driver.driver_id == vk::DriverId::MESA_TURNIP {
+            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+        } else {
+            vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+        };
         if let Err(error) = shell_queue::install(&owner.entry, instance.handle()) {
             // SAFETY: nothing was created from the device yet.
             unsafe { device.destroy_device(None) };
@@ -809,6 +836,7 @@ impl Gpu {
             timing: (std::env::var_os("DENIAL_COMPOSER_GPU_TIMING").is_some()
                 && limits.timestamp_compute_and_graphics == vk::TRUE)
                 .then_some(limits.timestamp_period),
+            frame_usage,
             draws_layout: vk::DescriptorSetLayout::null(),
             image_layout: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
@@ -995,7 +1023,13 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout, FEATURES_ALL)
+        self.pipeline_in(
+            program,
+            format,
+            self.layout,
+            FEATURES_ALL,
+            program == Program::Blur,
+        )
     }
 
     /// `pipeline`, specialized for `features` (`record::Glass::features`).
@@ -1005,7 +1039,7 @@ impl GpuInner {
         format: vk::Format,
         features: u32,
     ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout, features)
+        self.pipeline_in(program, format, self.layout, features, false)
     }
 
     /// The pipeline of `program` that samples `image` at binding 0 (through
@@ -1020,7 +1054,20 @@ impl GpuInner {
         image: &Image,
         features: u32,
     ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout_for(image), features)
+        self.pipeline_in(program, format, self.layout_for(image), features, false)
+    }
+
+    /// `pipeline_with`, writing its result rather than blending it: for a
+    /// frame's first draw where it covers the frame's area, which over the
+    /// transparent clear it replaces would leave the same pixels.
+    pub(super) fn pipeline_replacing(
+        &self,
+        program: Program,
+        format: vk::Format,
+        image: &Image,
+        features: u32,
+    ) -> Result<vk::Pipeline> {
+        self.pipeline_in(program, format, self.layout_for(image), features, true)
     }
 
     /// The pipeline layout that samples `image` at binding 0.
@@ -1034,9 +1081,10 @@ impl GpuInner {
         format: vk::Format,
         layout: vk::PipelineLayout,
         features: u32,
+        replace: bool,
     ) -> Result<vk::Pipeline> {
         let mut pipelines = lock(&self.pipelines);
-        if let Some(pipeline) = pipelines.get(&(program, format, layout, features)) {
+        if let Some(pipeline) = pipelines.get(&(program, format, layout, features, replace)) {
             return Ok(*pipeline);
         }
         // shaders/features.glsl's constant; programs without it ignore it.
@@ -1081,9 +1129,9 @@ impl GpuInner {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        // Premultiplied source over; the blur replaces.
+        // Premultiplied source over, unless it replaces (the blur).
         let blend = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(program != Program::Blur)
+            .blend_enable(!replace)
             .src_color_blend_factor(vk::BlendFactor::ONE)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -1114,7 +1162,7 @@ impl GpuInner {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[create], None)
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
-        pipelines.insert((program, format, layout, features), pipeline);
+        pipelines.insert((program, format, layout, features, replace), pipeline);
         Ok(pipeline)
     }
 
@@ -2434,7 +2482,7 @@ mod gpu_timing {
             sums.parts[kind as usize] += us(ticks[index], ticks[index + 1]);
             sums.counts[kind as usize] += 1;
         }
-        if sums.frames == 1000 {
+        if sums.frames == 1000 && !cfg!(test) {
             let f = sums.frames as f64;
             let parts: Vec<String> = (0..11)
                 .map(|kind| {
@@ -2462,6 +2510,36 @@ mod gpu_timing {
             };
         }
     }
+
+    /// The submissions measured since the last call, and each part's
+    /// average time (µs) and count per submission; benchmarks read this
+    /// instead of the log.
+    #[cfg(test)]
+    pub(super) fn take() -> (u64, f64, Vec<(&'static str, f64, f64)>) {
+        let mut sums = SUMS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let f = sums.frames.max(1) as f64;
+        let parts = (0..NAMES.len())
+            .filter(|&kind| sums.counts[kind] > 0)
+            .map(|kind| (NAMES[kind], sums.parts[kind] / f, sums.counts[kind] as f64 / f))
+            .collect();
+        let taken = (sums.frames, sums.total / f, parts);
+        *sums = Sums {
+            frames: 0,
+            total: 0.0,
+            parts: [0.0; 11],
+            counts: [0; 11],
+            instances: 0,
+        };
+        taken
+    }
+}
+
+/// `gpu_timing::take`, for the GPU benchmarks.
+#[cfg(test)]
+pub(super) fn take_gpu_timing() -> (u64, f64, Vec<(&'static str, f64, f64)>) {
+    gpu_timing::take()
 }
 
 // SAFETY: `mapped` points into memory this frame owns; the frame is used by
@@ -2913,6 +2991,7 @@ impl Frame {
             area[2].clamp(0, width as i32),
             area[3].clamp(0, height as i32),
         ];
+        let target_area = [left, top, right, bottom];
         let area = vk::Rect2D {
             offset: vk::Offset2D {
                 x: left,
@@ -3313,8 +3392,7 @@ impl Frame {
             // The pool resets a buffer implicitly when it begins again.
             d.begin_command_buffer(
                 command,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                &vk::CommandBufferBeginInfo::default().flags(self.gpu.frame_usage),
             )
             .map_err(|e| vk_error("begin commands", e))?;
             let timing = self.gpu.timing.is_some();
@@ -3484,9 +3562,25 @@ impl Frame {
                 record_merges(d, command, merges, merge_pipeline, &push_images);
             }
             stamp(Some(gpu_timing::MERGES));
+            // Where the frame's first draw covers its area, that draw writes
+            // rather than blends, and nothing clears: over the transparent
+            // clear it would leave the same pixels. Clearing a 1080x2400
+            // target took 1.2 ms on an Adreno 610.
+            let replacing = draws_target
+                && match steps.first() {
+                    Some(Step::Draws(batch)) => {
+                        batch.layers.is_none()
+                            && draws[batch.first as usize].covers(target_area, target.size)
+                    }
+                    _ => false,
+                };
             // Nothing changed: the target already shows the frame.
             let steps = if draws_target {
-                begin_target(vk::AttachmentLoadOp::CLEAR);
+                begin_target(if replacing {
+                    vk::AttachmentLoadOp::DONT_CARE
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                });
                 steps
             } else {
                 &[]
@@ -3511,62 +3605,75 @@ impl Frame {
                     &record.to_ne_bytes(),
                 );
             };
+            // The frame's area in framebuffer pixels: x0, y0, x1, y1.
+            let area_pixels = [
+                area.offset.x,
+                area.offset.y,
+                area.offset.x + area.extent.width as i32,
+                area.offset.y + area.extent.height as i32,
+            ];
+            let scissor = |[x0, y0, x1, y1]: [i32; 4]| vk::Rect2D {
+                offset: vk::Offset2D { x: x0, y: y0 },
+                extent: vk::Extent2D {
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                },
+            };
+            // Target pixels (left, top, right, bottom) as framebuffer pixels
+            // (rows H - y) within the frame's area; None when none are.
+            let target_height = target.size.1 as i32;
+            let in_area = |[left, top, right, bottom]: [i32; 4]| {
+                let rect = record::pixels_intersect(
+                    [left, target_height - bottom, right, target_height - top],
+                    area_pixels,
+                );
+                (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+            };
+            // One instance in pieces: `inner`, disjoint framebuffer
+            // rectangles within the area, with `light`, the rest of the area
+            // with `full`. Every pixel once, as one draw would.
+            let draw_pieces =
+                |inner: &[[i32; 4]], light: vk::Pipeline, full: vk::Pipeline, instance: u32| {
+                    use_pipeline(light);
+                    for &rect in inner {
+                        d.cmd_set_scissor(command, 0, &[scissor(rect)]);
+                        d.cmd_draw(command, 4, 1, 0, instance);
+                    }
+                    use_pipeline(full);
+                    for rect in record::pixels_outside(area_pixels, inner) {
+                        d.cmd_set_scissor(command, 0, &[scissor(rect)]);
+                        d.cmd_draw(command, 4, 1, 0, instance);
+                    }
+                    d.cmd_set_scissor(command, 0, &[area]);
+                };
             // A glass material's quad. Where an upright surface has a large
-            // flat interior, that draws with the light FEATURE_INTERIOR
-            // pipeline, scissored, and the edge bands around it with the full
-            // one: every pixel once, as one draw would.
+            // flat interior, that draws with the light pipeline (without
+            // FEATURE_EDGE) and the edge bands around it with the full one.
             let draw_glass = |record: u32| -> Result<()> {
                 let material = &glasses[record as usize];
                 let features = material.features(clips);
                 push_glass(record);
-                let target_height = target.size.1 as i32;
-                // The interior, as framebuffer rows (H - target y), within
-                // the frame's area.
-                let inner = material.interior().and_then(|[left, top, right, bottom]| {
-                    let x0 = left.max(area.offset.x);
-                    let x1 = right.min(area.offset.x + area.extent.width as i32);
-                    let y0 = (target_height - bottom).max(area.offset.y);
-                    let y1 = (target_height - top).min(area.offset.y + area.extent.height as i32);
-                    // Not worth five draws for a small surface.
-                    (x1 - x0 >= 64 && y1 - y0 >= 64).then_some([x0, y0, x1, y1])
-                });
-                let Some([x0, y0, x1, y1]) = inner else {
-                    use_pipeline(glass(features)?);
-                    d.cmd_draw(command, 4, 1, 0, record);
-                    return Ok(());
-                };
-                let rect = |x0: i32, y0: i32, x1: i32, y1: i32| vk::Rect2D {
-                    offset: vk::Offset2D { x: x0, y: y0 },
-                    extent: vk::Extent2D {
-                        width: (x1 - x0) as u32,
-                        height: (y1 - y0) as u32,
-                    },
-                };
-                let [ax0, ay0] = [area.offset.x, area.offset.y];
-                let [ax1, ay1] = [
-                    ax0 + area.extent.width as i32,
-                    ay0 + area.extent.height as i32,
-                ];
-                use_pipeline(glass(features | FEATURE_INTERIOR)?);
-                d.cmd_set_scissor(command, 0, &[rect(x0, y0, x1, y1)]);
-                d.cmd_draw(command, 4, 1, 0, record);
-                use_pipeline(glass(features)?);
-                for [bx0, by0, bx1, by1] in [
-                    [ax0, ay0, ax1, y0],
-                    [ax0, y1, ax1, ay1],
-                    [ax0, y0, x0, y1],
-                    [x1, y0, ax1, y1],
-                ] {
-                    if bx1 > bx0 && by1 > by0 {
-                        d.cmd_set_scissor(command, 0, &[rect(bx0, by0, bx1, by1)]);
+                // Not worth five draws for a small surface.
+                let inner = material
+                    .interior()
+                    .and_then(in_area)
+                    .filter(|[x0, y0, x1, y1]| x1 - x0 >= 64 && y1 - y0 >= 64);
+                match inner {
+                    Some(inner) => draw_pieces(
+                        &[inner],
+                        glass(features & !FEATURE_EDGE)?,
+                        glass(features)?,
+                        record,
+                    ),
+                    None => {
+                        use_pipeline(glass(features)?);
                         d.cmd_draw(command, 4, 1, 0, record);
                     }
                 }
-                d.cmd_set_scissor(command, 0, &[area]);
                 Ok(())
             };
             let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
-            for step in steps {
+            for (index, step) in steps.iter().enumerate() {
                 match step {
                     Step::Draws(batch) => {
                         let key = (batch.image.view, batch.nearest, batch.look.view);
@@ -3575,23 +3682,72 @@ impl Frame {
                             push_images(&batch.image, batch.nearest, Some(&batch.look), None);
                             push_layers(layers, batch.nearest);
                             bound = Some(key);
+                            d.cmd_draw(command, 4, batch.count, 0, batch.first);
                         } else {
-                            let range = batch.first as usize..(batch.first + batch.count) as usize;
-                            let features = draws[range]
-                                .iter()
-                                .fold(0, |features, draw| features | draw.features(clips));
-                            use_pipeline(gpu.pipeline_with(
-                                Program::Compose,
-                                target.format,
-                                &batch.image,
-                                features,
-                            )?);
+                            let features = |first: u32, count: u32| {
+                                draws[first as usize..(first + count) as usize]
+                                    .iter()
+                                    .fold(0, |features, draw| features | draw.features(clips))
+                            };
+                            let compose = |features: u32, replace: bool| {
+                                if replace {
+                                    gpu.pipeline_replacing(
+                                        Program::Compose,
+                                        target.format,
+                                        &batch.image,
+                                        features,
+                                    )
+                                } else {
+                                    gpu.pipeline_with(
+                                        Program::Compose,
+                                        target.format,
+                                        &batch.image,
+                                        features,
+                                    )
+                                }
+                            };
+                            let replace = replacing && index == 0;
                             if bound != Some(key) {
                                 push_images(&batch.image, batch.nearest, Some(&batch.look), None);
                                 bound = Some(key);
                             }
+                            // A window alone in its batch draws its whole
+                            // interior with the light pipeline (without
+                            // FEATURE_EDGE), its corners and edges with the
+                            // full one; a frame's first draw that replaces
+                            // draws alone.
+                            let mut first = batch.first;
+                            if replace || batch.count == 1 {
+                                let own = features(first, 1);
+                                let inner: Vec<[i32; 4]> = draws[first as usize]
+                                    .interior(target.size)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(in_area)
+                                    .collect();
+                                let whole: i32 = inner
+                                    .iter()
+                                    .map(|[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0))
+                                    .sum();
+                                if whole >= WINDOW_PIECES_MIN {
+                                    draw_pieces(
+                                        &inner,
+                                        compose(own & !FEATURE_EDGE, replace)?,
+                                        compose(own, replace)?,
+                                        first,
+                                    );
+                                } else {
+                                    use_pipeline(compose(own, replace)?);
+                                    d.cmd_draw(command, 4, 1, 0, first);
+                                }
+                                first += 1;
+                            }
+                            let rest = batch.first + batch.count - first;
+                            if rest > 0 {
+                                use_pipeline(compose(features(first, rest), false)?);
+                                d.cmd_draw(command, 4, rest, 0, first);
+                            }
                         }
-                        d.cmd_draw(command, 4, batch.count, 0, batch.first);
                         instances += batch.count;
                         stamp(Some(match draws[batch.first as usize].kind() {
                             super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,

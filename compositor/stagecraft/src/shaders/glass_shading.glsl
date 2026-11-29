@@ -144,7 +144,7 @@ vec3 graded(vec3 rgb, vec3 rim) {
 
 // The glass surface at target pixel `target`.
 vec4 glass(vec2 target) {
-  if (HAS(FEATURE_INTERIOR)) {
+  if (!HAS(FEATURE_EDGE)) {
     // What the rest computes at a signed distance at or below
     // -max(bevel, 2): full coverage, no displacement, no rim.
     glass_coverage = 1.0;
