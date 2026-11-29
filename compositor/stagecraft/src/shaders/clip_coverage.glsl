@@ -95,8 +95,12 @@ float drawClipsCoverage(Clip head, uint first, uint count, vec2 scene) {
 
 // The product of `count` clips from `first`.
 float clipsCoverage(uint first, uint count, vec2 scene) {
-  float coverage = 1.0;
-  for (uint i = 0u; i < count; ++i) {
+  if (!HAS(FEATURE_CLIP) || count == 0u) {
+    return 1.0;
+  }
+  // The first clip straight; a loop only where the batch has more.
+  float coverage = clipCoverage(clips[first], scene);
+  for (uint i = 1u; HAS(FEATURE_CLIPS) && i < count; ++i) {
     coverage *= clipCoverage(clips[first + i], scene);
   }
   return coverage;

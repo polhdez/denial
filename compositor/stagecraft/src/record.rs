@@ -30,6 +30,11 @@ pub(super) const FEATURE_PATH: u32 = 1 << 4;
 pub(super) const FEATURE_LOOK: u32 = 1 << 5;
 pub(super) const FEATURE_STRIP: u32 = 1 << 6;
 pub(super) const FEATURE_MERGED: u32 = 1 << 7;
+pub(super) const FEATURE_GLASS: u32 = 1 << 8;
+pub(super) const FEATURE_DISPERSION: u32 = 1 << 9;
+pub(super) const FEATURE_SHAPED: u32 = 1 << 10;
+pub(super) const FEATURE_OVERLAY: u32 = 1 << 11;
+pub(super) const FEATURE_INTERIOR: u32 = 1 << 12;
 /// Every feature: the programs as they are unspecialized.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -48,6 +53,27 @@ pub(super) struct ClipRecord {
     /// A path clip: its first edge, edge count, 1 for even-odd, 1 for a
     /// path. Zeros for a rectangle.
     path: [u32; 4],
+}
+
+/// The clip features (`FEATURE_CLIP`, `_CLIPS`, `_PATH`) of `count` clips
+/// from `first` in `clips`, the frame's clip records. A run outside `clips`
+/// counts as holding a path.
+fn clip_features(clips: &[ClipRecord], first: u32, count: u32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut features = FEATURE_CLIP;
+    if count > 1 {
+        features |= FEATURE_CLIPS;
+    }
+    let first = first as usize;
+    let path = clips
+        .get(first..first + count as usize)
+        .is_none_or(|run| run.iter().any(|clip| clip.path[3] != 0));
+    if path {
+        features |= FEATURE_PATH;
+    }
+    features
 }
 
 /// One draw; std430 layout of `Draw` in `shaders/draw.glsl`.
@@ -282,19 +308,7 @@ impl Draw {
         let [kind, clip_count, edge, _] = self.flags;
         let window = kind != KIND_SLICE && kind != KIND_TEXTURE;
         let mut features = if window { FEATURE_WINDOW } else { FEATURE_SLICE };
-        if clip_count > 0 {
-            features |= FEATURE_CLIP;
-            let first = self.clip_first as usize;
-            let path = clips
-                .get(first..first + clip_count as usize)
-                .is_none_or(|run| run.iter().any(|clip| clip.path[3] != 0));
-            if path {
-                features |= FEATURE_PATH;
-            }
-        }
-        if clip_count > 1 {
-            features |= FEATURE_CLIPS;
-        }
+        features |= clip_features(clips, self.clip_first, clip_count);
         // The shaders' own comparisons, so NaN agrees: it grades through
         // the look and has no strip.
         if self.params[3] != 0.0 {
@@ -1335,6 +1349,60 @@ impl Draw {
 }
 
 impl Glass {
+    /// The features the glass shaders need for this material
+    /// (`FEATURE_*`), tested as they test them: a glass surface, its
+    /// dispersion, a turned blur, an overlay, and its clips in `clips`.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let mut features = clip_features(clips, self.clip_first, self.clip_count);
+        if self.mode == MODE_GLASS {
+            features |= FEATURE_GLASS;
+        }
+        if self.dispersion > 0.0001 {
+            features |= FEATURE_DISPERSION;
+        }
+        if self.shaped_blur != 0 {
+            features |= FEATURE_SHAPED;
+        }
+        if self.overlay != [0.0; 4] {
+            features |= FEATURE_OVERLAY;
+        }
+        features
+    }
+
+    /// The whole target pixels (left, top, right, bottom) where a glass
+    /// surface is flat and fully covered, for `FEATURE_INTERIOR`: a signed
+    /// distance at or below -max(bevel, 2) in its frame. Inset by the
+    /// largest corner radius too, a rounded rectangle's distance there is
+    /// the distance to its nearest side. None for a blur, or a surface
+    /// whose frame is turned in target pixels.
+    pub(super) fn interior(&self) -> Option<[i32; 4]> {
+        let [sx, kx, tx, _] = self.to_material0;
+        let [ky, sy, ty, _] = self.to_material1;
+        if self.mode != MODE_GLASS || kx != 0.0 || ky != 0.0 || sx == 0.0 || sy == 0.0 {
+            return None;
+        }
+        let radius = self.radii.into_iter().fold(0.0_f32, f32::max);
+        let bevel = self.thickness.max(0.0001) * self.bevel_width_scale;
+        // A pixel of margin for rounding.
+        let inset = radius.max(bevel).max(2.0) + 1.0;
+        let [_, _, width, height] = self.shape;
+        // Material = s * target + t on each axis.
+        let [x0, x1] = [(inset - tx) / sx, (width - inset - tx) / sx];
+        let [y0, y1] = [(inset - ty) / sy, (height - inset - ty) / sy];
+        let rect = [
+            x0.min(x1).ceil(),
+            y0.min(y1).ceil(),
+            x0.max(x1).floor(),
+            y0.max(y1).floor(),
+        ];
+        let fits = width - inset > inset
+            && height - inset > inset
+            && rect.iter().all(|v| v.abs() < 1.0e7)
+            && rect[2] > rect[0]
+            && rect[3] > rect[1];
+        fits.then(|| rect.map(|v| v as i32))
+    }
+
     /// Maps the glass onto its frost, `plan`'s last level at the top left of
     /// `storage` texels (the frost images' last level).
     pub(super) fn place_frost(&mut self, plan: &FrostPlan, storage: (u32, u32)) {
@@ -2418,6 +2486,73 @@ pub(super) mod tests {
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {
         (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
+    }
+
+    /// glass_shading.glsl's signed distance to the rounded surface.
+    fn surface_distance(glass: &Glass, [x, y]: [f32; 2]) -> f32 {
+        let half = [glass.shape[2] * 0.5, glass.shape[3] * 0.5];
+        let centered = [x - half[0], y - half[1]];
+        let radius = match (centered[0] < 0.0, centered[1] < 0.0) {
+            (true, true) => glass.radii[0],
+            (false, true) => glass.radii[1],
+            (false, false) => glass.radii[2],
+            (true, false) => glass.radii[3],
+        }
+        .clamp(0.0, half[0].min(half[1]));
+        let q = [
+            centered[0].abs() - (half[0] - radius),
+            centered[1].abs() - (half[1] - radius),
+        ];
+        let outside = [q[0].max(0.0), q[1].max(0.0)];
+        (outside[0] * outside[0] + outside[1] * outside[1]).sqrt() + q[0].max(q[1]).min(0.0)
+            - radius
+    }
+
+    /// Every pixel of a glass's interior is where the full shader is flat
+    /// and fully covered, upright or flipped; the pixels just outside it
+    /// need not be.
+    #[test]
+    fn a_glass_interior_is_flat_and_covered() {
+        let radii = [[30.0; 2], [20.0; 2], [10.0; 2], [0.0; 2]];
+        let material = glass_material([40.0, 20.0, 216.0, 108.0], radii);
+        for transform in [Matrix3::IDENTITY, flip(128)] {
+            let glass = super::material(
+                &material,
+                &plain_local(),
+                ClipSpan::default(),
+                &transform,
+                (256, 128),
+            )
+            .unwrap()
+            .unwrap()
+            .glass;
+            let [left, top, right, bottom] = glass.interior().expect("a large upright surface");
+            assert!(left > 40 && right < 216 && top > 20 && bottom < 108);
+            let bevel = glass.thickness.max(0.0001) * glass.bevel_width_scale;
+            for y in top..bottom {
+                for x in left..right {
+                    let centre = [x as f32 + 0.5, y as f32 + 0.5];
+                    let distance = surface_distance(&glass, material_at(&glass, centre));
+                    assert!(distance <= -bevel.max(2.0), "{x},{y}: {distance}");
+                }
+            }
+        }
+        // A blur has no surface; a turned one no upright interior.
+        let blur = Material {
+            glass: None,
+            ..material.clone()
+        };
+        let blur = super::material(
+            &blur,
+            &plain_local(),
+            ClipSpan::default(),
+            &Matrix3::IDENTITY,
+            (256, 128),
+        )
+        .unwrap()
+        .unwrap()
+        .glass;
+        assert_eq!(blur.interior(), None);
     }
 
     #[test]

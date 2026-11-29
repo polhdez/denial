@@ -31,11 +31,13 @@ void main() {
   // No discard: derivatives stay defined for the whole quad.
   // A turned blur's edge, antialiased over one physical pixel as
   // Impeller's analytic edges; before any branch, it takes derivatives.
-  const float bounds = GLASS.shaped_blur != 0u ? edge(boundsDistance(v_target)) : 1.0;
-  const vec4 material = GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
+  const float bounds =
+      HAS(FEATURE_SHAPED) && GLASS.shaped_blur != 0u ? edge(boundsDistance(v_target)) : 1.0;
+  const vec4 material =
+      HAS(FEATURE_GLASS) && GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
   // Frozen glass's overlay within the surface, over the faded material;
   // a no-op for every other material.
-  const vec4 overlay = GLASS.overlay * glass_coverage;
+  const vec4 overlay = HAS(FEATURE_OVERLAY) ? GLASS.overlay * glass_coverage : vec4(0.0);
   frag_color = (overlay + material * GLASS.material_opacity * (1.0 - overlay.a)) *
                (GLASS.opacity * clip * bounds);
 }

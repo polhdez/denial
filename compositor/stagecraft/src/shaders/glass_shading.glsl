@@ -133,8 +133,24 @@ vec3 tinted(vec3 color) {
              strength);
 }
 
+// The tint, saturation and brightness of the frost `rgb` seen through the
+// glass, plus its rim light.
+vec3 graded(vec3 rgb, vec3 rim) {
+  rgb = tinted(rgb) + rim;
+  rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, GLASS.saturation);
+  rgb += GLASS.brightness >= 0.0 ? GLASS.brightness * (1.0 - rgb) : GLASS.brightness * rgb;
+  return clamp(rgb, 0.0, 1.0);
+}
+
 // The glass surface at target pixel `target`.
 vec4 glass(vec2 target) {
+  if (HAS(FEATURE_INTERIOR)) {
+    // What the rest computes at a signed distance at or below
+    // -max(bevel, 2): full coverage, no displacement, no rim.
+    glass_coverage = 1.0;
+    const vec4 frost = sampleFrost(target);
+    return vec4(graded(straightRgb(frost), vec3(0.0)) * frost.a, frost.a);
+  }
   float signed_distance;
   vec2 outward_normal;
   float normal_confidence;
@@ -169,17 +185,13 @@ vec4 glass(vec2 target) {
   }
   const vec4 green = sampleFrost(target + displacement);
   vec3 rgb = straightRgb(green);
-  if (GLASS.dispersion > 0.0001 && any(notEqual(displacement, vec2(0.0)))) {
+  if (HAS(FEATURE_DISPERSION) && GLASS.dispersion > 0.0001 &&
+      any(notEqual(displacement, vec2(0.0)))) {
     const float chroma = GLASS.dispersion * 0.5;
     rgb.r = straightRgb(sampleFrost(target + displacement * (1.0 + chroma))).r;
     rgb.b = straightRgb(sampleFrost(target + displacement * (1.0 - chroma))).b;
   }
-  const vec3 background = rgb;
-  rgb = tinted(rgb);
-  rgb += rimLight(normal, signed_distance, thickness, height, background);
-  rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, GLASS.saturation);
-  rgb += GLASS.brightness >= 0.0 ? GLASS.brightness * (1.0 - rgb) : GLASS.brightness * rgb;
-  rgb = clamp(rgb, 0.0, 1.0);
+  rgb = graded(rgb, rimLight(normal, signed_distance, thickness, height, rgb));
   return vec4(rgb * green.a, green.a) * coverage;
 }
 

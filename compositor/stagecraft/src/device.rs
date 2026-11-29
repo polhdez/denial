@@ -24,7 +24,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FEATURES_ALL, FrostPlan, Glass};
+use super::record::{ClipRecord, Draw, FEATURE_INTERIOR, FEATURES_ALL, FrostPlan, Glass};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -996,6 +996,16 @@ impl GpuInner {
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
         self.pipeline_in(program, format, self.layout, FEATURES_ALL)
+    }
+
+    /// `pipeline`, specialized for `features` (`record::Glass::features`).
+    pub(super) fn pipeline_specialized(
+        &self,
+        program: Program,
+        format: vk::Format,
+        features: u32,
+    ) -> Result<vk::Pipeline> {
+        self.pipeline_in(program, format, self.layout, features)
     }
 
     /// The pipeline of `program` that samples `image` at binding 0 (through
@@ -3014,9 +3024,9 @@ impl Frame {
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
-        // Compose and window-glass pipelines are chosen per draw, by what it
-        // needs (`pipeline_with`).
-        let glass = gpu.pipeline(Program::Glass, target.format)?;
+        // Pipelines are chosen per draw, by what it needs (`pipeline_with`,
+        // `pipeline_specialized`).
+        let glass = |features: u32| gpu.pipeline_specialized(Program::Glass, target.format, features);
         let command = self.command;
         // Everything the submission reads or writes, target first.
         self.keep.clear();
@@ -3501,6 +3511,60 @@ impl Frame {
                     &record.to_ne_bytes(),
                 );
             };
+            // A glass material's quad. Where an upright surface has a large
+            // flat interior, that draws with the light FEATURE_INTERIOR
+            // pipeline, scissored, and the edge bands around it with the full
+            // one: every pixel once, as one draw would.
+            let draw_glass = |record: u32| -> Result<()> {
+                let material = &glasses[record as usize];
+                let features = material.features(clips);
+                push_glass(record);
+                let target_height = target.size.1 as i32;
+                // The interior, as framebuffer rows (H - target y), within
+                // the frame's area.
+                let inner = material.interior().and_then(|[left, top, right, bottom]| {
+                    let x0 = left.max(area.offset.x);
+                    let x1 = right.min(area.offset.x + area.extent.width as i32);
+                    let y0 = (target_height - bottom).max(area.offset.y);
+                    let y1 = (target_height - top).min(area.offset.y + area.extent.height as i32);
+                    // Not worth five draws for a small surface.
+                    (x1 - x0 >= 64 && y1 - y0 >= 64).then_some([x0, y0, x1, y1])
+                });
+                let Some([x0, y0, x1, y1]) = inner else {
+                    use_pipeline(glass(features)?);
+                    d.cmd_draw(command, 4, 1, 0, record);
+                    return Ok(());
+                };
+                let rect = |x0: i32, y0: i32, x1: i32, y1: i32| vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                };
+                let [ax0, ay0] = [area.offset.x, area.offset.y];
+                let [ax1, ay1] = [
+                    ax0 + area.extent.width as i32,
+                    ay0 + area.extent.height as i32,
+                ];
+                use_pipeline(glass(features | FEATURE_INTERIOR)?);
+                d.cmd_set_scissor(command, 0, &[rect(x0, y0, x1, y1)]);
+                d.cmd_draw(command, 4, 1, 0, record);
+                use_pipeline(glass(features)?);
+                for [bx0, by0, bx1, by1] in [
+                    [ax0, ay0, ax1, y0],
+                    [ax0, y1, ax1, ay1],
+                    [ax0, y0, x0, y1],
+                    [x1, y0, ax1, y1],
+                ] {
+                    if bx1 > bx0 && by1 > by0 {
+                        d.cmd_set_scissor(command, 0, &[rect(bx0, by0, bx1, by1)]);
+                        d.cmd_draw(command, 4, 1, 0, record);
+                    }
+                }
+                d.cmd_set_scissor(command, 0, &[area]);
+                Ok(())
+            };
             let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
             for step in steps {
                 match step {
@@ -3542,10 +3606,8 @@ impl Frame {
                         ..
                     }) => {
                         bound = None;
-                        use_pipeline(glass);
                         push_images(image, false, None, None);
-                        push_glass(*record);
-                        d.cmd_draw(command, 4, 1, 0, *record);
+                        draw_glass(*record)?;
                         stamp(Some(gpu_timing::GLASS));
                     }
                     Step::Material(material) => {
@@ -3571,7 +3633,8 @@ impl Frame {
                                     Program::WindowGlass,
                                     target.format,
                                     &window.image,
-                                    draws[window.draw as usize].features(clips),
+                                    draws[window.draw as usize].features(clips)
+                                        | glasses[material.record as usize].features(clips),
                                 )?),
                             }
                             push_images(
@@ -3583,10 +3646,8 @@ impl Frame {
                             d.cmd_draw(command, 4, 1, 0, window.draw);
                             stamp(Some(gpu_timing::WINDOW_GLASS));
                         } else {
-                            use_pipeline(glass);
                             push_images(&frost.tile, false, None, None);
-                            push_glass(material.record);
-                            d.cmd_draw(command, 4, 1, 0, material.record);
+                            draw_glass(material.record)?;
                             stamp(Some(gpu_timing::GLASS));
                         }
                     }

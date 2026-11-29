@@ -48,7 +48,7 @@ void main() {
     // Fragment rows run top-down in memory, target pixels bottom-up.
     const vec2 target = vec2(gl_FragCoord.x, GLASS.target_height - gl_FragCoord.y);
     const vec4 backdrop =
-        GLASS.mode == kModeGlass ? glass(target) : sampleFrost(target);
+        HAS(FEATURE_GLASS) && GLASS.mode == kModeGlass ? glass(target) : sampleFrost(target);
     surface += backdrop * material * (1.0 - surface.a);
   }
   // Disjoint coverages avoid double blending at the inner AA edge.
