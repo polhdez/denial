@@ -33,7 +33,9 @@ float materialCoverage() {
 void main() {
   glass_index = v_flags.w;
   const float clip =
-      drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, v_flags.y, v_scene.xy / v_scene.z);
+      HAS(FEATURE_CLIP)
+          ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, v_flags.y, v_scene.xy / v_scene.z)
+          : 1.0;
   float outer;
   float inner;
   windowCoverage(v_local, outer, inner);

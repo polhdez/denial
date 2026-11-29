@@ -18,8 +18,11 @@ const uint kWindow = 2u;
 void main() {
   const uvec4 flags = v_flags;
   const vec4 params = v_params;
+  // Each term reads its varyings only where the batch may need it.
   const float clip =
-      drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z);
+      HAS(FEATURE_CLIP)
+          ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z)
+          : 1.0;
   // No discard: derivatives stay defined for the whole quad, and a
   // transparent premultiplied result leaves the target unchanged.
   const vec4 limits = v_limits;
@@ -31,15 +34,16 @@ void main() {
     return;
   }
 #endif
-  if (flags.x == kSlice || flags.x == kTexture) {
+  if (!HAS(FEATURE_WINDOW) ||
+      (HAS(FEATURE_SLICE) && (flags.x == kSlice || flags.x == kTexture))) {
     // A merged window's layer (flags.z) covers nothing where it reaches
     // past its buffer, as the GLES merge pass discards there.
-    const bool past = flags.z != 0u &&
+    const bool past = HAS(FEATURE_MERGED) && flags.z != 0u &&
                       (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))));
     const float alpha = past ? 0.0 : params.y * clip;
     // A texture beside its backing strip covers only its destination; the
     // strip takes its texel, the rest of the quad stays clear.
-    if (v_strip.z > v_strip.x && !inCoverage(uv)) {
+    if (HAS(FEATURE_STRIP) && v_strip.z > v_strip.x && !inCoverage(uv)) {
       frag_color = inStrip(uv) ? stripColor() * alpha : vec4(0.0);
       return;
     }

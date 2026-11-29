@@ -2,13 +2,15 @@
 // Shared by compose.frag and window_glass.frag; the includer declares
 // `surface_texture` and the draw's varyings (draw_varyings.glsl).
 
+#include "features.glsl"
+
 // The client's app look; a stand-in when it has none (params.w is 0).
 layout(set = 1, binding = 2) uniform sampler3D look_texture;
 
 // A premultiplied client sample through its app look, as GLES grades the
 // copy: straight color, the look on the SDR range, premultiplied again.
 vec4 graded(vec4 color) {
-  if (v_params.w == 0.0) {
+  if (!HAS(FEATURE_LOOK) || v_params.w == 0.0) {
     return color;
   }
   const float alpha = color.a;
@@ -120,7 +122,7 @@ vec4 windowSurface(vec2 uv, float inner) {
     if (inCoverage(uv)) {
       return graded(texture(surface_texture, clamp(uv, limits.xy, limits.zw))) * v_params.z;
     }
-    if (inStrip(uv)) {
+    if (HAS(FEATURE_STRIP) && inStrip(uv)) {
       return stripColor() * v_params.z;
     }
   }

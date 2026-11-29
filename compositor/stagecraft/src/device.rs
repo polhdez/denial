@@ -24,7 +24,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FrostPlan, Glass};
+use super::record::{ClipRecord, Draw, FEATURES_ALL, FrostPlan, Glass};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -458,7 +458,8 @@ pub(super) struct GpuInner {
     descriptor_pool: vk::DescriptorPool,
     /// By program, target format and pipeline layout (the shared one, or a
     /// YCbCr conversion's).
-    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
+    /// By program, target format, layout and feature set (`record::FEATURE_*`).
+    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout, u32), vk::Pipeline>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
@@ -994,18 +995,22 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout)
+        self.pipeline_in(program, format, self.layout, FEATURES_ALL)
     }
 
-    /// The pipeline of `program` that samples `image` at binding 0: through
-    /// its YCbCr conversion when it has one.
-    pub(super) fn pipeline_for(
+    /// The pipeline of `program` that samples `image` at binding 0 (through
+    /// its YCbCr conversion when it has one), specialized for the draws
+    /// `features` describes (`record::Draw::features`): a compose or
+    /// window-glass batch that needs less than every feature gets a
+    /// pipeline without the rest.
+    pub(super) fn pipeline_with(
         &self,
         program: Program,
         format: vk::Format,
         image: &Image,
+        features: u32,
     ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout_for(image))
+        self.pipeline_in(program, format, self.layout_for(image), features)
     }
 
     /// The pipeline layout that samples `image` at binding 0.
@@ -1018,11 +1023,21 @@ impl GpuInner {
         program: Program,
         format: vk::Format,
         layout: vk::PipelineLayout,
+        features: u32,
     ) -> Result<vk::Pipeline> {
         let mut pipelines = lock(&self.pipelines);
-        if let Some(pipeline) = pipelines.get(&(program, format, layout)) {
+        if let Some(pipeline) = pipelines.get(&(program, format, layout, features)) {
             return Ok(*pipeline);
         }
+        // shaders/features.glsl's constant; programs without it ignore it.
+        let feature_data = features.to_ne_bytes();
+        let feature_entry = [vk::SpecializationMapEntry::default()
+            .constant_id(0)
+            .offset(0)
+            .size(std::mem::size_of::<u32>())];
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&feature_entry)
+            .data(&feature_data);
         let (vertex, fragment) = self.modules[Program::ALL
             .iter()
             .position(|own| *own == program)
@@ -1035,7 +1050,8 @@ impl GpuInner {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment)
-                .name(c"main"),
+                .name(c"main")
+                .specialization_info(&specialization),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         // Quads are 4-vertex strips; the blur pass draws one triangle.
@@ -1088,7 +1104,7 @@ impl GpuInner {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[create], None)
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
-        pipelines.insert((program, format, layout), pipeline);
+        pipelines.insert((program, format, layout, features), pipeline);
         Ok(pipeline)
     }
 
@@ -2998,9 +3014,9 @@ impl Frame {
         }
         let gpu = Arc::clone(&self.gpu);
         let d = &gpu.device;
-        let compose = gpu.pipeline(Program::Compose, target.format)?;
+        // Compose and window-glass pipelines are chosen per draw, by what it
+        // needs (`pipeline_with`).
         let glass = gpu.pipeline(Program::Glass, target.format)?;
-        let window_glass = gpu.pipeline(Program::WindowGlass, target.format)?;
         let command = self.command;
         // Everything the submission reads or writes, target first.
         self.keep.clear();
@@ -3496,12 +3512,16 @@ impl Frame {
                             push_layers(layers, batch.nearest);
                             bound = Some(key);
                         } else {
-                            use_pipeline(match batch.image.ycbcr {
-                                Some(_) => {
-                                    gpu.pipeline_for(Program::Compose, target.format, &batch.image)?
-                                }
-                                None => compose,
-                            });
+                            let range = batch.first as usize..(batch.first + batch.count) as usize;
+                            let features = draws[range]
+                                .iter()
+                                .fold(0, |features, draw| features | draw.features(clips));
+                            use_pipeline(gpu.pipeline_with(
+                                Program::Compose,
+                                target.format,
+                                &batch.image,
+                                features,
+                            )?);
                             if bound != Some(key) {
                                 push_images(&batch.image, batch.nearest, Some(&batch.look), None);
                                 bound = Some(key);
@@ -3547,14 +3567,12 @@ impl Frame {
                                     use_pipeline(window_glass_layered);
                                     push_layers(layers, window.nearest);
                                 }
-                                None if window.image.ycbcr.is_some() => {
-                                    use_pipeline(gpu.pipeline_for(
-                                        Program::WindowGlass,
-                                        target.format,
-                                        &window.image,
-                                    )?)
-                                }
-                                None => use_pipeline(window_glass),
+                                None => use_pipeline(gpu.pipeline_with(
+                                    Program::WindowGlass,
+                                    target.format,
+                                    &window.image,
+                                    draws[window.draw as usize].features(clips),
+                                )?),
                             }
                             push_images(
                                 &window.image,

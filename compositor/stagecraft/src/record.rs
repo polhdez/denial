@@ -19,6 +19,20 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+/// What the compose and window-glass programs may need for a draw, as
+/// `shaders/features.glsl` numbers it: a batch's pipeline is specialized
+/// for the union over its draws, and leaves the rest out.
+pub(super) const FEATURE_SLICE: u32 = 1 << 0;
+pub(super) const FEATURE_WINDOW: u32 = 1 << 1;
+pub(super) const FEATURE_CLIP: u32 = 1 << 2;
+pub(super) const FEATURE_CLIPS: u32 = 1 << 3;
+pub(super) const FEATURE_PATH: u32 = 1 << 4;
+pub(super) const FEATURE_LOOK: u32 = 1 << 5;
+pub(super) const FEATURE_STRIP: u32 = 1 << 6;
+pub(super) const FEATURE_MERGED: u32 = 1 << 7;
+/// Every feature: the programs as they are unspecialized.
+pub(super) const FEATURES_ALL: u32 = u32::MAX;
+
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
@@ -258,6 +272,41 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// The features the shaders need for this draw (`FEATURE_*`), tested
+    /// as they test them: its kind, its clips in `clips` (the frame's clip
+    /// records), its app look, backing strip and merged-layer edge. A clip
+    /// run outside `clips` counts as holding a path.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let [kind, clip_count, edge, _] = self.flags;
+        let window = kind != KIND_SLICE && kind != KIND_TEXTURE;
+        let mut features = if window { FEATURE_WINDOW } else { FEATURE_SLICE };
+        if clip_count > 0 {
+            features |= FEATURE_CLIP;
+            let first = self.clip_first as usize;
+            let path = clips
+                .get(first..first + clip_count as usize)
+                .is_none_or(|run| run.iter().any(|clip| clip.path[3] != 0));
+            if path {
+                features |= FEATURE_PATH;
+            }
+        }
+        if clip_count > 1 {
+            features |= FEATURE_CLIPS;
+        }
+        // The shaders' own comparisons, so NaN agrees: it grades through
+        // the look and has no strip.
+        if self.params[3] != 0.0 {
+            features |= FEATURE_LOOK;
+        }
+        if self.strip[2] > self.strip[0] {
+            features |= FEATURE_STRIP;
+        }
+        if !window && edge != 0 {
+            features |= FEATURE_MERGED;
+        }
+        features
     }
 
     /// Whether `hide` left it out.
