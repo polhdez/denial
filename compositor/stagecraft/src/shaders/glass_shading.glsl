@@ -2,13 +2,12 @@
 // window_glass.frag. The surface, refraction and lighting model is
 // Impeller's glass.frag (Denial's fork), adapted from liquid_glass_renderer,
 // Copyright 2025 Tim Lehmann for whynotmake.it, used under the MIT License.
-// The including shader declares `frost_texture` and includes glass.glsl.
+// The including shader declares `frost_texture` and includes glass.glsl
+// and glass_pass.glsl.
 
-// The material this fragment draws: set first in main.
-uint glass_index;
 // The surface's antialiased coverage where glass() last evaluated it.
 float glass_coverage = 0.0;
-#define GLASS glasses[glass_index]
+#define GLASS pass
 
 vec4 sampleFrost(vec2 target) {
   const vec2 uv = (target - GLASS.frost.xy) * GLASS.frost.zw;
@@ -19,7 +18,7 @@ vec4 sampleFrost(vec2 target) {
 // Flat-interior color transform (tint -> saturation -> brightness) applied
 // directly to premultiplied frost pixels without dividing by alpha.
 vec4 shadeInterior(vec4 green) {
-  if (GLASS.color_identity != 0u) {
+  if (!HAS(FEATURE_COLOR) || (GLASS.flags & kPassColorIdentity) != 0u) {
     return green;
   }
   const vec3 rgb = vec3(
@@ -40,7 +39,7 @@ vec2 materialPosition(vec2 target) {
 // Signed distance to the material's rectangle in its own frame, physical
 // pixels: a turned blur's edge.
 float boundsDistance(vec2 target) {
-  const vec2 half_size = max(GLASS.shape.zw * 0.5, vec2(0.0001));
+  const vec2 half_size = GLASS.half_size_light.xy;
   const vec2 q = abs(materialPosition(target) - half_size) - half_size;
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
 }
@@ -138,7 +137,7 @@ vec3 rimLight(vec3 normal, float signed_distance, float thickness,
 }
 
 vec3 tinted(vec3 color) {
-  const float strength = clamp(GLASS.tint_strength * GLASS.tint.a, 0.0, 1.0);
+  const float strength = GLASS.tint.a;
   if (dot(GLASS.tint.rgb, vec3(0.299, 0.587, 0.114)) < 0.5) {
     return mix(color, color * GLASS.tint.rgb * 2.0, strength);
   }
@@ -185,13 +184,13 @@ vec4 glass(vec2 target) {
                                      sqrt(max(0.0, 1.0 - slope * slope))));
   const float height = glassHeight(signed_distance / GLASS.bevel_width_scale, thickness);
   const vec3 ray = refract(vec3(0.0, 0.0, -1.0), normal,
-                           1.0 / max(GLASS.refractive_index, 1.0));
+                           1.0 / max(GLASS.to_material0.w, 1.0));
   const vec2 displacement = ray.xy * ((height + thickness * 8.0) /
                                       max(0.001, abs(ray.z))) *
-                            GLASS.refraction_depth_scale;
+                            GLASS.to_material1.w;
   const vec4 green = sampleFrost(target + displacement);
   vec3 rgb = straightRgb(green);
-  if (GLASS.dispersion > 0.0001 && any(notEqual(displacement, vec2(0.0)))) {
+  if (HAS(FEATURE_DISPERSION) && GLASS.dispersion > 0.0001 && any(notEqual(displacement, vec2(0.0)))) {
     const float chroma = GLASS.dispersion * 0.5;
     rgb.r = straightRgb(sampleFrost(target + displacement * (1.0 + chroma))).r;
     rgb.b = straightRgb(sampleFrost(target + displacement * (1.0 - chroma))).b;

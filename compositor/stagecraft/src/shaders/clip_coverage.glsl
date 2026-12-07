@@ -1,4 +1,5 @@
 // Clip coverage for fragment shaders; needs clip.glsl.
+#include "features.glsl"
 
 // Path clips' polygon edges in their clips' spaces: x0, y0, x1, y1.
 layout(std430, set = 0, binding = 3) restrict readonly buffer Edges {
@@ -37,7 +38,7 @@ float clipCoverage(Clip clip, vec2 scene) {
   const float w = dot(clip.m2.xyz, p);
   const vec2 q = vec2(dot(clip.m0.xyz, p), dot(clip.m1.xyz, p)) / w;
   const vec4 rect = clip.rect;
-  if (clip.path.w != 0u) {
+  if (HAS(FEATURE_PATH) && clip.path.w != 0u) {
     return pathCoverage(clip.path, rect, q);
   }
   if (all(equal(clip.radii_top, vec4(0.0))) &&
@@ -82,11 +83,11 @@ float clipCoverage(Clip clip, vec2 scene) {
 // came flat from the vertex shader (draw_varyings.glsl): most draws have
 // one clip or none, and Adreno reads storage slowly per pixel.
 float drawClipsCoverage(Clip head, uint first, uint count, vec2 scene) {
-  if (count == 0u) {
+  if (!HAS(FEATURE_CLIP) || count == 0u) {
     return 1.0;
   }
   float coverage = clipCoverage(head, scene);
-  for (uint i = 1u; i < count; ++i) {
+  for (uint i = 1u; HAS(FEATURE_CLIPS) && i < count; ++i) {
     coverage *= clipCoverage(clips[first + i], scene);
   }
   return coverage;
@@ -95,7 +96,11 @@ float drawClipsCoverage(Clip head, uint first, uint count, vec2 scene) {
 // The product of `count` clips from `first`.
 float clipsCoverage(uint first, uint count, vec2 scene) {
   float coverage = 1.0;
-  for (uint i = 0u; i < count; ++i) {
+  if (!HAS(FEATURE_CLIP)) {
+    return coverage;
+  }
+  const uint last = HAS(FEATURE_CLIPS) ? count : min(count, 1u);
+  for (uint i = 0u; i < last; ++i) {
     coverage *= clipCoverage(clips[first + i], scene);
   }
   return coverage;

@@ -6,18 +6,16 @@
 // exceeds the material's threshold: surface + material * (1 - surface.a).
 #include "draw.glsl"
 #include "glass.glsl"
+#include "glass_pass.glsl"
 #include "clip_coverage.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D surface_texture;
 layout(set = 1, binding = 1) uniform sampler2D frost_texture;
 
-// The material and draw records, pushed per draw: uniform across the draw, so
-// Adreno hoists both into the preamble instead of reading storage per pixel or
-// holding 20 flat varyings in GPRs.
-layout(push_constant) uniform WindowGlassPass {
-  uint record;
-  uint draw;
-} pass;
+// The material comes pushed (glass_pass.glsl), and with it the draw record's
+// index: uniform across the draw, so Adreno hoists the draw into the
+// preamble instead of reading storage per pixel or holding 20 flat varyings
+// in GPRs.
 
 layout(location = 0) in vec2 v_local;
 layout(location = 1) in vec3 v_scene;
@@ -53,10 +51,10 @@ layout(location = 0) out vec4 frag_color;
 // Inside the window's material bounds, when it has them (a popup's
 // geometry inside its client-drawn shadow).
 float materialCoverage() {
-  if (GLASS.has_material_bounds == 0u) {
+  if (!HAS(FEATURE_BOUNDS) || (GLASS.flags & kPassMaterialBounds) == 0u) {
     return 1.0;
   }
-  const vec4 bounds = GLASS.quad;
+  const vec4 bounds = glasses[pass.record].quad;
   const vec2 inside = min(v_local - bounds.xy, bounds.zw - v_local);
   const vec2 coverage =
       clamp(inside / max(fwidth(v_local), vec2(0.00001)) + 0.5, 0.0, 1.0);
@@ -64,9 +62,8 @@ float materialCoverage() {
 }
 
 void main() {
-  glass_index = pass.record;
   const float clip =
-      DRAW.flags.y > 0u
+      HAS(FEATURE_CLIP) && DRAW.flags.y > 0u
           ? clipsCoverage(DRAW.clip_first, DRAW.flags.y, v_scene.xy / v_scene.z)
           : 1.0;
   float outer;
@@ -81,7 +78,8 @@ void main() {
     // Fragment rows run top-down in memory, target pixels bottom-up.
     const vec2 target = vec2(gl_FragCoord.x, GLASS.target_height - gl_FragCoord.y);
     const vec4 backdrop =
-        GLASS.mode == kModeGlass ? glass(target) : sampleFrost(target);
+        HAS(FEATURE_GLASS) && (GLASS.flags & kPassGlass) != 0u ? glass(target)
+                                                       : sampleFrost(target);
     surface += backdrop * material * (1.0 - surface.a);
   }
   // Disjoint coverages avoid double blending at the inner AA edge.

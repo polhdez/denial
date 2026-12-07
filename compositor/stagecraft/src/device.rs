@@ -24,7 +24,7 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FrostPlan, Glass};
+use super::record::{ClipRecord, Draw, FEATURES_ALL, FrostPlan, Glass, GlassPass};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -159,6 +159,15 @@ pub(super) struct BlurPass {
 }
 
 const _: () = assert!(std::mem::size_of::<BlurPass>() == 128);
+
+/// The push constants every program shares a layout for: the largest of
+/// `BlurPass` and `GlassPass`.
+const PUSH_CONSTANTS_SIZE: usize =
+    if std::mem::size_of::<GlassPass>() > std::mem::size_of::<BlurPass>() {
+        std::mem::size_of::<GlassPass>()
+    } else {
+        std::mem::size_of::<BlurPass>()
+    };
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
 /// How an imported image is used.
@@ -485,7 +494,8 @@ pub(super) struct GpuInner {
     descriptor_pool: vk::DescriptorPool,
     /// By program, target format and pipeline layout (the shared one, or a
     /// YCbCr conversion's).
-    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
+    /// And by feature set (`record::FEATURE_*`).
+    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout, u32), vk::Pipeline>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
@@ -810,6 +820,14 @@ impl Gpu {
                 instance.get_physical_device_properties(physical).limits,
             )
         };
+        if (limits.max_push_constants_size as usize) < PUSH_CONSTANTS_SIZE {
+            // SAFETY: nothing was created from the device yet.
+            unsafe { device.destroy_device(None) };
+            return Err(format!(
+                "Stagecraft: the device pushes {} bytes of constants, not {PUSH_CONSTANTS_SIZE}",
+                limits.max_push_constants_size
+            ));
+        }
         if let Err(error) = shell_queue::install(&owner.entry, instance.handle()) {
             // SAFETY: nothing was created from the device yet.
             unsafe { device.destroy_device(None) };
@@ -958,7 +976,7 @@ impl GpuInner {
             let sets = [self.draws_layout, self.image_layout];
             let constants = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                .size(std::mem::size_of::<BlurPass>() as u32)];
+                .size(PUSH_CONSTANTS_SIZE as u32)];
             self.layout = d
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -1021,18 +1039,34 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout)
+        self.pipeline_in(program, format, self.layout, FEATURES_ALL)
     }
 
-    /// The pipeline of `program` that samples `image` at binding 0: through
-    /// its YCbCr conversion when it has one.
-    pub(super) fn pipeline_for(
+    /// The pipeline of `program` that samples `image` at binding 0 (through
+    /// its YCbCr conversion when it has one), specialized for the records
+    /// `features` describes (`record::Draw::features`,
+    /// `record::Glass::features`): a batch that needs less than every
+    /// feature gets a pipeline without the rest, and with it fewer
+    /// registers.
+    pub(super) fn pipeline_with(
         &self,
         program: Program,
         format: vk::Format,
         image: &Image,
+        features: u32,
     ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout_for(image))
+        self.pipeline_in(program, format, self.layout_for(image), features)
+    }
+
+    /// `program` specialized for `features`, with the shared layout.
+    #[cfg(test)]
+    pub(super) fn pipeline_specialized(
+        &self,
+        program: Program,
+        format: vk::Format,
+        features: u32,
+    ) -> Result<vk::Pipeline> {
+        self.pipeline_in(program, format, self.layout, features)
     }
 
     /// The pipeline layout that samples `image` at binding 0.
@@ -1045,11 +1079,21 @@ impl GpuInner {
         program: Program,
         format: vk::Format,
         layout: vk::PipelineLayout,
+        features: u32,
     ) -> Result<vk::Pipeline> {
         let mut pipelines = lock(&self.pipelines);
-        if let Some(pipeline) = pipelines.get(&(program, format, layout)) {
+        if let Some(pipeline) = pipelines.get(&(program, format, layout, features)) {
             return Ok(*pipeline);
         }
+        // shaders/features.glsl's constant; programs without it ignore it.
+        let feature_data = features.to_ne_bytes();
+        let feature_entry = [vk::SpecializationMapEntry::default()
+            .constant_id(0)
+            .offset(0)
+            .size(std::mem::size_of::<u32>())];
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&feature_entry)
+            .data(&feature_data);
         let (vertex, fragment) = self.modules[Program::ALL
             .iter()
             .position(|own| *own == program)
@@ -1062,7 +1106,8 @@ impl GpuInner {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(fragment)
-                .name(c"main"),
+                .name(c"main")
+                .specialization_info(&specialization),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         // Quads are 4-vertex strips; the blur pass draws one triangle.
@@ -1115,7 +1160,7 @@ impl GpuInner {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[create], None)
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
-        pipelines.insert((program, format, layout), pipeline);
+        pipelines.insert((program, format, layout, features), pipeline);
         Ok(pipeline)
     }
 
@@ -1177,7 +1222,7 @@ impl GpuInner {
                 let sets = [self.draws_layout, ycbcr.image_layout];
                 let constants = [vk::PushConstantRange::default()
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-                    .size(std::mem::size_of::<BlurPass>() as u32)];
+                    .size(PUSH_CONSTANTS_SIZE as u32)];
                 ycbcr.layout = d.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
                         .set_layouts(&sets)
@@ -2153,16 +2198,6 @@ pub(super) struct Repair<'a> {
     pub(super) rects: &'a [[i32; 4]],
 }
 
-/// The composer's pipelines for one target format.
-struct Pipelines {
-    compose: vk::Pipeline,
-    compose_single: vk::Pipeline,
-    glass: vk::Pipeline,
-    window_glass: vk::Pipeline,
-    compose_layered: vk::Pipeline,
-    window_glass_layered: vk::Pipeline,
-}
-
 /// A native window's layers merged into its image before the frame draws:
 /// `batches` name the layers' draw records, in paint order.
 pub(super) struct Merge {
@@ -3096,7 +3131,6 @@ impl Frame {
             Some(merge) => gpu.pipeline(Program::Compose, merge.image.format)?,
             None => vk::Pipeline::null(),
         };
-        let mut layered = false;
         for step in steps {
             let layers = match step {
                 Step::Draws(batch) => batch.layers.as_ref(),
@@ -3106,7 +3140,6 @@ impl Frame {
                     .and_then(|window| window.layers.as_ref()),
             };
             for image in layers.into_iter().flat_map(|layers| layers.iter()) {
-                layered = true;
                 if !self.keep.iter().any(|kept| Arc::ptr_eq(kept, image)) {
                     self.keep.push(Arc::clone(image));
                 }
@@ -3138,28 +3171,6 @@ impl Frame {
                 }
             }
         }
-        let pipelines = |format: vk::Format| -> Result<Pipelines> {
-            Ok(Pipelines {
-                compose: gpu.pipeline(Program::Compose, format)?,
-                compose_single: gpu.pipeline(Program::ComposeSingle, format)?,
-                glass: gpu.pipeline(Program::Glass, format)?,
-                window_glass: gpu.pipeline(Program::WindowGlass, format)?,
-                // Made when a frame first draws a window from its layers.
-                compose_layered: match layered {
-                    true => gpu.pipeline(Program::ComposeLayered, format)?,
-                    false => vk::Pipeline::null(),
-                },
-                window_glass_layered: match layered {
-                    true => gpu.pipeline(Program::WindowGlassLayered, format)?,
-                    false => vk::Pipeline::null(),
-                },
-            })
-        };
-        let target_pipelines = pipelines(target.format)?;
-        let backdrop_pipelines = match backdrop {
-            Some((image, _)) => Some(pipelines(image.format)?),
-            None => None,
-        };
         let fresh_frost = steps
             .iter()
             .any(|step| matches!(step, Step::Material(material) if material.fresh));
@@ -3577,46 +3588,44 @@ impl Frame {
             };
             // The glass program's record index (glass.frag's `GlassPass`), and
             // window glass's material + draw indices (`WindowGlassPass`).
-            let push_glass = |record: u32| {
+            // A single draw's record (compose_single.frag).
+            let push_draw = |draw: u32| {
                 d.cmd_push_constants(
                     command,
                     gpu.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &record.to_ne_bytes(),
+                    &draw.to_ne_bytes(),
                 );
             };
-            let push_window_glass = |record: u32, draw: u32| {
-                let mut bytes = [0u8; 8];
-                bytes[..4].copy_from_slice(&record.to_ne_bytes());
-                bytes[4..].copy_from_slice(&draw.to_ne_bytes());
+            // A material, and under window glass its window's draw record
+            // (glass_pass.glsl).
+            let push_glass = |record: u32, draw: u32| {
                 d.cmd_push_constants(
                     command,
                     gpu.layout,
                     vk::ShaderStageFlags::FRAGMENT,
                     0,
-                    &bytes,
+                    glasses[record as usize].pass(record, draw).bytes(),
                 );
             };
-            // Records `steps` into `into`'s `area` from draw `from` up, with
-            // its format's `pipelines`; a material made again makes its
-            // frost from `into` when `frosts`, else from the backdrop
-            // before.
+            // Records `steps` into `into`'s `area` from draw `from` up; a
+            // material made again makes its frost from `into` when
+            // `frosts`, else from the backdrop before. Each draw's pipeline
+            // is specialized for what it needs (`GpuInner::pipeline_with`).
             let run = |into: &Image,
                        area: vk::Rect2D,
-                       pipelines: &Pipelines,
                        from: u32,
                        frosts: bool,
                        steps: &[Step]|
              -> Result<()> {
-                let &Pipelines {
-                    compose,
-                    compose_single,
-                    glass,
-                    window_glass,
-                    compose_layered,
-                    window_glass_layered,
-                } = pipelines;
+                // The features of draws `range`, and of a material.
+                let draw_features = |range: std::ops::Range<u32>| {
+                    draws[range.start as usize..range.end as usize]
+                        .iter()
+                        .fold(0, |features, draw| features | draw.features(clips))
+                };
+                let glass_features = |record: u32| glasses[record as usize].features(clips);
                 begin(into, area, vk::AttachmentLoadOp::CLEAR);
                 pipeline.set(vk::Pipeline::null());
                 let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
@@ -3654,31 +3663,30 @@ impl Frame {
                             let first = batch.first.max(from);
                             let count = batch.first + batch.count - first;
                             let key = (batch.image.view, batch.nearest, batch.look.view);
+                            let features = draw_features(first..first + count);
                             if let Some(layers) = &batch.layers {
-                                use_pipeline(compose_layered);
+                                use_pipeline(gpu.pipeline_with(
+                                    Program::ComposeLayered,
+                                    into.format,
+                                    &batch.image,
+                                    features,
+                                )?);
                                 push_images(&batch.image, batch.nearest, Some(&batch.look), None);
                                 push_layers(layers, batch.nearest);
                                 bound = Some(key);
                             } else {
+                                let program = match count {
+                                    1 => Program::ComposeSingle,
+                                    _ => Program::Compose,
+                                };
+                                use_pipeline(gpu.pipeline_with(
+                                    program,
+                                    into.format,
+                                    &batch.image,
+                                    features,
+                                )?);
                                 if count == 1 {
-                                    use_pipeline(match batch.image.ycbcr {
-                                        Some(_) => gpu.pipeline_for(
-                                            Program::ComposeSingle,
-                                            into.format,
-                                            &batch.image,
-                                        )?,
-                                        None => compose_single,
-                                    });
-                                    push_glass(first);
-                                } else {
-                                    use_pipeline(match batch.image.ycbcr {
-                                        Some(_) => gpu.pipeline_for(
-                                            Program::Compose,
-                                            into.format,
-                                            &batch.image,
-                                        )?,
-                                        None => compose,
-                                    });
+                                    push_draw(first);
                                 }
                                 if bound != Some(key) {
                                     push_images(
@@ -3705,9 +3713,14 @@ impl Frame {
                             ..
                         }) => {
                             bound = None;
-                            use_pipeline(glass);
+                            use_pipeline(gpu.pipeline_with(
+                                Program::Glass,
+                                into.format,
+                                image,
+                                glass_features(*record),
+                            )?);
                             push_images(image, false, None, None);
-                            push_glass(*record);
+                            push_glass(*record, 0);
                             d.cmd_draw(command, 4, 1, 0, *record);
                             stamp(Some(gpu_timing::GLASS));
                         }
@@ -3757,19 +3770,20 @@ impl Frame {
                             }
                             bound = None;
                             if let Some(window) = &material.window {
-                                match &window.layers {
-                                    Some(layers) => {
-                                        use_pipeline(window_glass_layered);
-                                        push_layers(layers, window.nearest);
-                                    }
-                                    None if window.image.ycbcr.is_some() => {
-                                        use_pipeline(gpu.pipeline_for(
-                                            Program::WindowGlass,
-                                            into.format,
-                                            &window.image,
-                                        )?)
-                                    }
-                                    None => use_pipeline(window_glass),
+                                let features = draw_features(window.draw..window.draw + 1)
+                                    | glass_features(material.record);
+                                let program = match window.layers {
+                                    Some(_) => Program::WindowGlassLayered,
+                                    None => Program::WindowGlass,
+                                };
+                                use_pipeline(gpu.pipeline_with(
+                                    program,
+                                    into.format,
+                                    &window.image,
+                                    features,
+                                )?);
+                                if let Some(layers) = &window.layers {
+                                    push_layers(layers, window.nearest);
                                 }
                                 push_images(
                                     &window.image,
@@ -3777,13 +3791,18 @@ impl Frame {
                                     Some(&window.look),
                                     Some(&frost.tile),
                                 );
-                                push_window_glass(material.record, window.draw);
+                                push_glass(material.record, window.draw);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                                 stamp(Some(gpu_timing::WINDOW_GLASS));
                             } else {
-                                use_pipeline(glass);
+                                use_pipeline(gpu.pipeline_with(
+                                    Program::Glass,
+                                    into.format,
+                                    &frost.tile,
+                                    glass_features(material.record),
+                                )?);
                                 push_images(&frost.tile, false, None, None);
-                                push_glass(material.record);
+                                push_glass(material.record, 0);
                                 d.cmd_draw(command, 4, 1, 0, material.record);
                                 stamp(Some(gpu_timing::GLASS));
                             }
@@ -3795,23 +3814,16 @@ impl Frame {
             };
             // Nothing changed: the target already shows the frame.
             if draws_target {
-                if let (Some((image, reads)), Some(pipelines)) = (backdrop, &backdrop_pipelines) {
+                if let Some((image, reads)) = backdrop {
                     let last = steps
                         .iter()
                         .rposition(
                             |step| matches!(step, Step::Material(material) if material.fresh),
                         )
                         .map_or(0, |last| last + 1);
-                    run(image, reads, pipelines, 0, true, &steps[..last])?;
+                    run(image, reads, 0, true, &steps[..last])?;
                 }
-                run(
-                    target,
-                    area,
-                    &target_pipelines,
-                    from,
-                    backdrop.is_none(),
-                    steps,
-                )?;
+                run(target, area, from, backdrop.is_none(), steps)?;
             }
             self.query_kinds = kinds.into_inner();
             self.query_instances = instances.get();

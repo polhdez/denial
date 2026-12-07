@@ -19,6 +19,47 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+/// What the compose, glass and window-glass programs may need, as
+/// `shaders/features.glsl` numbers it: a batch's pipeline is specialized
+/// for the union over its records, and leaves the rest out.
+pub(super) const FEATURE_SLICE: u32 = 1 << 0;
+pub(super) const FEATURE_WINDOW: u32 = 1 << 1;
+pub(super) const FEATURE_CLIP: u32 = 1 << 2;
+pub(super) const FEATURE_CLIPS: u32 = 1 << 3;
+pub(super) const FEATURE_PATH: u32 = 1 << 4;
+pub(super) const FEATURE_LOOK: u32 = 1 << 5;
+pub(super) const FEATURE_STRIP: u32 = 1 << 6;
+pub(super) const FEATURE_MERGED: u32 = 1 << 7;
+pub(super) const FEATURE_GLASS: u32 = 1 << 8;
+pub(super) const FEATURE_DISPERSION: u32 = 1 << 9;
+pub(super) const FEATURE_SHAPED: u32 = 1 << 10;
+pub(super) const FEATURE_OVERLAY: u32 = 1 << 11;
+pub(super) const FEATURE_BOUNDS: u32 = 1 << 12;
+pub(super) const FEATURE_COLOR: u32 = 1 << 13;
+/// Every feature: the programs as they are unspecialized.
+pub(super) const FEATURES_ALL: u32 = u32::MAX;
+
+/// The clip features of a run of `count` clips from `first` in `clips`
+/// (the frame's clip records). A run outside `clips` counts as holding a
+/// path.
+fn clip_features(first: u32, count: u32, clips: &[ClipRecord]) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut features = FEATURE_CLIP;
+    if count > 1 {
+        features |= FEATURE_CLIPS;
+    }
+    let first = first as usize;
+    let path = clips
+        .get(first..first + count as usize)
+        .is_none_or(|run| run.iter().any(|clip| clip.path[3] != 0));
+    if path {
+        features |= FEATURE_PATH;
+    }
+    features
+}
+
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
@@ -269,6 +310,32 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// The features the shaders need for this draw (`FEATURE_*`), tested
+    /// as they test them: its kind, its clips in `clips` (the frame's clip
+    /// records), its app look, backing strip and merged-layer edge.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let [kind, clip_count, edge, _] = self.flags;
+        let window = kind != KIND_SLICE && kind != KIND_TEXTURE;
+        let mut features = if window {
+            FEATURE_WINDOW
+        } else {
+            FEATURE_SLICE
+        };
+        features |= clip_features(self.clip_first, clip_count, clips);
+        // The shaders' own comparisons, so NaN agrees: it grades through
+        // the look and has no strip.
+        if self.params[3] != 0.0 {
+            features |= FEATURE_LOOK;
+        }
+        if self.strip[2] > self.strip[0] {
+            features |= FEATURE_STRIP;
+        }
+        if !window && edge != 0 {
+            features |= FEATURE_MERGED;
+        }
+        features
     }
 
     /// Whether `hide` left it out.
@@ -1321,7 +1388,150 @@ impl Draw {
     }
 }
 
+/// What the glass and window-glass programs read of a material per pixel,
+/// pushed per draw: `GlassPass` in `shaders/glass_pass.glsl`, 256 bytes,
+/// the most Turnip and panvk push.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GlassPass {
+    record: u32,
+    flags: u32,
+    thickness: f32,
+    bevel_width_scale: f32,
+    frost: [f32; 4],
+    frost_limits: [f32; 4],
+    to_material0: [f32; 4],
+    to_material1: [f32; 4],
+    radii: [f32; 4],
+    normal_transform: [f32; 4],
+    tint: [f32; 4],
+    interior: [f32; 4],
+    color_r: [f32; 4],
+    color_g: [f32; 4],
+    color_b: [f32; 4],
+    half_size_light: [f32; 4],
+    dispersion: f32,
+    rim_width: f32,
+    rim_falloff: f32,
+    light_intensity: f32,
+    edge_strength: f32,
+    opposite_light_strength: f32,
+    saturation: f32,
+    brightness: f32,
+    opacity: f32,
+    draw: u32,
+    target_height: f32,
+    alpha_threshold: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<GlassPass>() == 256);
+
+/// `GlassPass::flags`, as glass_pass.glsl numbers them.
+const PASS_GLASS: u32 = 1;
+const PASS_SHAPED: u32 = 2;
+const PASS_COLOR_IDENTITY: u32 = 4;
+const PASS_MATERIAL_BOUNDS: u32 = 8;
+
+impl GlassPass {
+    /// The pass as bytes, for `vkCmdPushConstants`.
+    pub(super) fn bytes(&self) -> &[u8] {
+        // SAFETY: plain 4-byte fields with no padding (the size assert).
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
 impl Glass {
+    /// This material, record `record`, pushed for its draw; `draw` is the
+    /// window's draw record under window glass.
+    pub(super) fn pass(&self, record: u32, draw: u32) -> GlassPass {
+        let mut flags = 0;
+        if self.mode == MODE_GLASS {
+            flags |= PASS_GLASS;
+        }
+        if self.shaped_blur != 0 {
+            flags |= PASS_SHAPED;
+        }
+        if self.color_identity != 0 {
+            flags |= PASS_COLOR_IDENTITY;
+        }
+        if self.has_material_bounds != 0 {
+            flags |= PASS_MATERIAL_BOUNDS;
+        }
+        let [_, _, width, height] = self.shape;
+        let [mut to_material0, mut to_material1] = [self.to_material0, self.to_material1];
+        to_material0[3] = self.refractive_index;
+        to_material1[3] = self.refraction_depth_scale;
+        let [r, g, b, a] = self.tint;
+        let [_, _, light_x, light_y] = self.half_size_light;
+        GlassPass {
+            record,
+            flags,
+            thickness: self.thickness,
+            bevel_width_scale: self.bevel_width_scale,
+            frost: self.frost,
+            frost_limits: self.frost_limits,
+            to_material0,
+            to_material1,
+            radii: self.radii,
+            normal_transform: self.normal_transform,
+            tint: [r, g, b, (self.tint_strength * a).clamp(0.0, 1.0)],
+            interior: self.interior,
+            color_r: self.color_r,
+            color_g: self.color_g,
+            color_b: self.color_b,
+            // The shader's own max, for a blur's bounds as for glass.
+            half_size_light: [
+                (width * 0.5).max(0.0001),
+                (height * 0.5).max(0.0001),
+                light_x,
+                light_y,
+            ],
+            dispersion: self.dispersion,
+            rim_width: self.rim_width,
+            rim_falloff: self.rim_falloff,
+            light_intensity: self.light_intensity,
+            edge_strength: self.edge_strength,
+            opposite_light_strength: self.opposite_light_strength,
+            saturation: self.saturation,
+            brightness: self.brightness,
+            opacity: self.opacity,
+            draw,
+            target_height: self.target_height,
+            alpha_threshold: self.alpha_threshold,
+        }
+    }
+
+    /// The features the glass and window-glass shaders need for this
+    /// material (`FEATURE_*`), tested as they test them.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let mut features = clip_features(self.clip_first, self.clip_count, clips);
+        if self.mode == MODE_GLASS {
+            features |= FEATURE_GLASS;
+            if self.dispersion > 0.0001 {
+                features |= FEATURE_DISPERSION;
+            }
+        }
+        if self.shaped_blur != 0 {
+            features |= FEATURE_SHAPED;
+        }
+        // An overlay or a faded material: anything but the no-op.
+        if self.overlay != [0.0; 4] || self.material_opacity != 1.0 {
+            features |= FEATURE_OVERLAY;
+        }
+        if self.has_material_bounds != 0 {
+            features |= FEATURE_BOUNDS;
+        }
+        if self.color_identity == 0 {
+            features |= FEATURE_COLOR;
+        }
+        features
+    }
+
     /// Stores the target-to-frost map: `uv = (target - frost.xy) * frost.zw`.
     fn set_frost_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32) {
         let inv_w = if right != left {

@@ -19,12 +19,14 @@
 #endif
 
 // The client's app look; a stand-in when it has none (params.w is 0).
+#include "features.glsl"
+
 layout(set = 1, binding = 2) uniform sampler3D look_texture;
 
 // A premultiplied client sample through its app look, as GLES grades the
 // copy: straight color, the look on the SDR range, premultiplied again.
 vec4 graded(vec4 color) {
-  if (WIN_PARAMS.w == 0.0) {
+  if (!HAS(FEATURE_LOOK) || WIN_PARAMS.w == 0.0) {
     return color;
   }
   const float alpha = color.a;
@@ -148,7 +150,7 @@ vec4 windowSurface(vec2 uv, float inner) {
     if (inCoverage(uv)) {
       return graded(textureLod(surface_texture, clamp(uv, limits.xy, limits.zw), 0.0)) * WIN_PARAMS.z;
     }
-    if (inStrip(uv)) {
+    if (HAS(FEATURE_STRIP) && inStrip(uv)) {
       return stripColor() * WIN_PARAMS.z;
     }
   }

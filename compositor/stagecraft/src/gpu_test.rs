@@ -2882,3 +2882,63 @@ fn pipeline_build_times() {
     }
     println!("all pipelines: {:.1} ms", total.as_secs_f64() * 1e3);
 }
+
+/// Builds each program for the feature sets frames meet most, so a
+/// driver's shader statistics (Mesa: IR3_SHADER_DEBUG=disasm) show what
+/// specialization leaves of each.
+#[test]
+#[ignore = "needs a GPU; prints build times"]
+fn pipeline_variant_build_times() {
+    use record::*;
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let format = ash::vk::Format::B8G8R8A8_UNORM;
+    let window = FEATURE_WINDOW;
+    let glass = FEATURE_GLASS | FEATURE_COLOR;
+    let variants: [(device::Program, &str, u32); 18] = [
+        (device::Program::Compose, "slice", FEATURE_SLICE),
+        (
+            device::Program::Compose,
+            "slice_clip",
+            FEATURE_SLICE | FEATURE_CLIP,
+        ),
+        (device::Program::Compose, "window", window),
+        (device::Program::Compose, "all", FEATURES_ALL),
+        (device::Program::ComposeSingle, "slice", FEATURE_SLICE),
+        (
+            device::Program::ComposeSingle,
+            "slice_clip",
+            FEATURE_SLICE | FEATURE_CLIP,
+        ),
+        (device::Program::ComposeSingle, "window", window),
+        (
+            device::Program::ComposeSingle,
+            "window_clip",
+            window | FEATURE_CLIP,
+        ),
+        (device::Program::Glass, "blur", 0),
+        (device::Program::Glass, "blur_clip", FEATURE_CLIP),
+        (device::Program::Glass, "glass", glass),
+        (
+            device::Program::Glass,
+            "glass_overlay",
+            glass | FEATURE_OVERLAY,
+        ),
+        (device::Program::Glass, "all", FEATURES_ALL),
+        (device::Program::WindowGlass, "blur", window),
+        (device::Program::WindowGlass, "glass", window | glass),
+        (device::Program::WindowGlass, "all", FEATURES_ALL),
+        (device::Program::ComposeLayered, "window", window),
+        (device::Program::WindowGlassLayered, "glass", window | glass),
+    ];
+    for (program, name, features) in variants {
+        let start = Instant::now();
+        gpu.0
+            .pipeline_specialized(program, format, features)
+            .expect("pipeline");
+        println!(
+            "{program:?}_{name} {format:?}: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+    }
+}
