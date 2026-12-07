@@ -307,25 +307,124 @@ mod popup_visible_geometry_tests {
 /// opaque region (`wl_surface.set_opaque_region`) that covers all it shows.
 /// The Vulkan composer then leaves out what it covers even when the buffer's
 /// format carries alpha.
+///
+/// `window` asks the same within the surface's XDG window geometry, which is
+/// all a window entry shows: the composer bounds a window's cover by its
+/// window and content rectangles, so shadow margins around the geometry (GTK
+/// keeps them even when tiled) need not be opaque there. Anything that shows
+/// the whole buffer, such as a texture entry, takes the first answer.
 #[cfg(feature = "flutter")]
-fn surface_opaque(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceOpacity {
+    opaque: bool,
+    window: bool,
+}
+
+#[cfg(feature = "flutter")]
+fn surface_opacity(
     states: &smithay::wayland::compositor::SurfaceData,
     renderer_state: &smithay::backend::renderer::utils::RendererSurfaceState,
-) -> bool {
+) -> SurfaceOpacity {
     let opacity = states
         .cached_state
         .get::<AlphaModifierSurfaceCachedState>()
         .current()
         .multiplier_f32()
         .unwrap_or(1.0);
-    opacity == 1.0
-        && renderer_state.view().is_some_and(|view| {
-            renderer_state.opaque_regions().is_some_and(|regions| {
-                Rectangle::from_size(view.dst)
-                    .subtract_rects(regions.iter().copied())
-                    .is_empty()
-            })
+    let (Some(view), Some(regions)) = (renderer_state.view(), renderer_state.opaque_regions())
+    else {
+        return SurfaceOpacity::default();
+    };
+    if opacity != 1.0 {
+        return SurfaceOpacity::default();
+    }
+    let geometry = (states.role == Some(smithay::wayland::shell::xdg::XDG_TOPLEVEL_ROLE))
+        .then(|| {
+            states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry
         })
+        .flatten();
+    opacity_within(Rectangle::from_size(view.dst), geometry, regions)
+}
+
+/// Whether `regions` cover a surface of `bounds`, and the part of it within
+/// its window `geometry` (all of it without one).
+#[cfg(feature = "flutter")]
+fn opacity_within(
+    bounds: Rectangle<i32, Logical>,
+    geometry: Option<Rectangle<i32, Logical>>,
+    regions: &[Rectangle<i32, Logical>],
+) -> SurfaceOpacity {
+    let covers =
+        |shown: Rectangle<i32, Logical>| shown.subtract_rects(regions.iter().copied()).is_empty();
+    let opaque = covers(bounds);
+    let window = opaque
+        || geometry
+            .and_then(|geometry| bounds.intersection(geometry))
+            .is_some_and(covers);
+    SurfaceOpacity { opaque, window }
+}
+
+#[cfg(all(test, feature = "flutter"))]
+mod surface_opacity_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// GTK tiled: a 580x1192 surface with 20 px shadow margins, opaque
+    /// within its 540x1152 geometry.
+    #[test]
+    fn margins_outside_the_geometry_keep_only_the_window_opaque() {
+        let bounds = rect(0, 0, 580, 1192);
+        let geometry = rect(20, 20, 540, 1152);
+        assert_eq!(
+            opacity_within(bounds, Some(geometry), &[geometry]),
+            SurfaceOpacity {
+                opaque: false,
+                window: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_region_short_of_the_geometry_is_not_opaque() {
+        let bounds = rect(0, 0, 580, 1192);
+        let geometry = rect(20, 20, 540, 1152);
+        // Rounded corners: the region leaves the top rows out.
+        let region = rect(20, 28, 540, 1144);
+        assert_eq!(
+            opacity_within(bounds, Some(geometry), &[region]),
+            SurfaceOpacity::default()
+        );
+    }
+
+    #[test]
+    fn a_whole_region_is_opaque_with_or_without_geometry() {
+        let bounds = rect(0, 0, 540, 1152);
+        let both = SurfaceOpacity {
+            opaque: true,
+            window: true,
+        };
+        assert_eq!(opacity_within(bounds, None, &[bounds]), both);
+        assert_eq!(
+            opacity_within(bounds, Some(rect(10, 10, 100, 100)), &[bounds]),
+            both
+        );
+    }
+
+    #[test]
+    fn a_geometry_off_the_surface_shows_nothing_opaque() {
+        let bounds = rect(0, 0, 100, 100);
+        assert_eq!(
+            opacity_within(bounds, Some(rect(200, 200, 50, 50)), &[rect(0, 0, 50, 50)]),
+            SurfaceOpacity::default()
+        );
+    }
 }
 
 /// Maps a rectangle in a [`cropped_buffer_canvas`] back to buffer pixels.
@@ -1008,7 +1107,7 @@ impl WaylandFrontend {
                 // still advance so producers are not waiting for an impossible sample.
                 let expects_sample =
                     expects_sample && opacity > 0.0 && self.surface_expects_sample(surface_id);
-                let opaque = surface_opaque(states, &renderer_state);
+                let declared = surface_opacity(states, &renderer_state);
                 let dmabuf = renderer_buffer
                     .and_then(|buffer| get_dmabuf(buffer).ok())
                     .cloned();
@@ -1066,7 +1165,8 @@ impl WaylandFrontend {
                 {
                     frame.set_feedback(super::presentation::surface_feedback(states));
                     frame.set_color(super::color_management::surface_color(states));
-                    frame.set_opaque(opaque);
+                    frame.set_opaque(declared.opaque);
+                    frame.set_window_opaque(declared.window);
                     frame.presentation = Some(canvas.unwrap_or_default());
                 }
                 let (width, height, source) = match canvas {
@@ -1112,7 +1212,7 @@ impl WaylandFrontend {
                     scale_120: u32::try_from(scale).unwrap_or(1).saturating_mul(120),
                     composition_order: u32::try_from(layers.len()).unwrap_or(u32::MAX),
                     opacity,
-                    opaque,
+                    opaque: declared.opaque,
                     window_geometry,
                 });
             },
@@ -1209,16 +1309,17 @@ impl WaylandFrontend {
         if !renderable {
             return None;
         }
-        let opaque = with_states(surface, |states| {
+        let opacity = with_states(surface, |states| {
             states
                 .data_map
                 .get::<RendererSurfaceStateUserData>()
-                .is_some_and(|renderer_state| {
+                .map(|renderer_state| {
                     let renderer_state = renderer_state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    surface_opaque(states, &renderer_state)
+                    surface_opacity(states, &renderer_state)
                 })
+                .unwrap_or_default()
         });
         let texture_id = i64::try_from(surface_id).ok().filter(|id| *id > 0)?;
         if let Some(((dmabuf, buffer_guard), damage)) = dmabuf_source {
@@ -1238,7 +1339,8 @@ impl WaylandFrontend {
             )
             .with_feedback(with_states(surface, super::presentation::surface_feedback))
             .with_color(with_states(surface, super::color_management::surface_color))
-            .with_opaque(opaque);
+            .with_opaque(opacity.opaque)
+            .with_window_opaque(opacity.window);
             if let Some(damage) = damage {
                 frame.set_damage(damage);
             }
@@ -1251,7 +1353,8 @@ impl WaylandFrontend {
                 ExternalTextureFrame::from_shm(texture_id, frame, expects_sample)
                     .with_feedback(with_states(surface, super::presentation::surface_feedback))
                     .with_color(with_states(surface, super::color_management::surface_color))
-                    .with_opaque(opaque)
+                    .with_opaque(opacity.opaque)
+                    .with_window_opaque(opacity.window)
             })
     }
 

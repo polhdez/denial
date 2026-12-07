@@ -975,6 +975,20 @@ impl ExternalTextureFrame {
         self
     }
 
+    /// Whether the surface declared its pixels opaque within its window
+    /// geometry: see `ExternalTextureSource::window_opaque`.
+    pub(crate) fn set_window_opaque(&mut self, value: bool) {
+        match &mut self.source {
+            ExternalTextureSource::Dmabuf { window_opaque, .. } => *window_opaque = value,
+            ExternalTextureSource::Shm(frame) => frame.window_opaque = value,
+        }
+    }
+
+    pub(crate) fn with_window_opaque(mut self, value: bool) -> Self {
+        self.set_window_opaque(value);
+        self
+    }
+
     pub(crate) fn from_dmabuf(
         texture_id: i64,
         dmabuf: Dmabuf,
@@ -999,6 +1013,7 @@ impl ExternalTextureFrame {
                 feedback: None,
                 color: None,
                 opaque: false,
+                window_opaque: false,
             },
             expects_sample,
             hidden: false,
@@ -1018,6 +1033,7 @@ impl ExternalTextureFrame {
                 feedback: None,
                 color: None,
                 opaque: false,
+                window_opaque: false,
             },
             expects_sample: false,
             hidden: false,
@@ -1034,6 +1050,7 @@ impl ExternalTextureFrame {
                 feedback: frame.feedback.clone(),
                 color: frame.color.clone(),
                 opaque: frame.opaque,
+                window_opaque: frame.window_opaque,
                 buffer_guard: Some(ExternalBufferGuard::OwnedShm { frame }),
             }
         } else {

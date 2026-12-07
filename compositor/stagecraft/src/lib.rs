@@ -1963,6 +1963,18 @@ impl Client {
             Self::Missing | Self::Merged { .. } | Self::Omitted(_) => false,
         }
     }
+
+    /// The client's surface declared its pixels opaque within its window
+    /// geometry (`ExternalTextureSource::window_opaque`): a window entry,
+    /// whose cover is bounded by its window, hides what lies under it.
+    fn declared_window_opaque(&self) -> bool {
+        match self {
+            Self::Image { sampled, .. } | Self::Converted { sampled, .. } => {
+                sampled.source.window_opaque()
+            }
+            Self::Missing | Self::Merged { .. } | Self::Omitted(_) => false,
+        }
+    }
 }
 
 /// What the handler resolves while the composer stages a scene. Neither
@@ -1988,6 +2000,9 @@ struct ResolvedClient {
     look: Option<Arc<Lut>>,
     /// Its pixels hide what lies under them.
     opaque: bool,
+    /// Its pixels within its window geometry hide what lies under them:
+    /// what a window entry, bounded by its window, may cover.
+    window_opaque: bool,
     /// A native window drawn from its layers: their images and where each
     /// lies in the window, lowest first.
     layers: Option<(Vec<Arc<Image>>, Vec<record::Layer>)>,
@@ -2401,10 +2416,12 @@ impl SceneComposer {
         resolve: &mut dyn Resolve,
     ) -> Result<Option<ResolvedClient>, Decline> {
         let declared_opaque = client.declared_opaque();
+        let declared_window_opaque = client.declared_window_opaque();
         let whole = |image: Arc<Image>, placement, look| {
             Some(ResolvedClient {
                 size: image.size,
                 opaque: image.opaque || declared_opaque,
+                window_opaque: image.opaque || declared_window_opaque,
                 image,
                 placement,
                 look,
@@ -2540,6 +2557,7 @@ impl SceneComposer {
             placement,
             look,
             opaque,
+            window_opaque: opaque,
             layers: Some((images, layers)),
         })
     }
@@ -3004,7 +3022,7 @@ impl SceneComposer {
                             Some(client) => client.layer(&mut draw, &mut staged.draws)?,
                             None => None,
                         };
-                        let opaque = client.as_ref().is_some_and(|client| client.opaque);
+                        let opaque = client.as_ref().is_some_and(|client| client.window_opaque);
                         let image = client.map(|client| (client.image, client.placement));
                         // A frame without a surface samples nothing; the
                         // previous image or the placeholder keeps the

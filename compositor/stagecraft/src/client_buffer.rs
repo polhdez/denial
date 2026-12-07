@@ -135,6 +135,8 @@ pub struct ShmTextureFrame {
     pub color: Option<Arc<denial_color::color_space::SurfaceColor>>,
     /// The surface's opaque region covers it: see `ExternalTextureSource::opaque`.
     pub opaque: bool,
+    /// See `ExternalTextureSource::window_opaque`.
+    pub window_opaque: bool,
 }
 
 impl ShmTextureFrame {
@@ -179,6 +181,7 @@ impl ShmTextureFrame {
             feedback: None,
             color: None,
             opaque: false,
+            window_opaque: false,
             // Keep the snapshot's Vec allocation intact. Converting Vec<u8>
             // into Arc<[u8]> may copy the complete client frame.
             rgba: Arc::new(ShmPixelStorage {
@@ -204,6 +207,7 @@ impl ShmTextureFrame {
             feedback: None,
             color: None,
             opaque: false,
+            window_opaque: false,
             rgba: Arc::new(ShmPixelStorage {
                 pixels: None,
                 pool: Weak::new(),
@@ -367,6 +371,8 @@ pub enum ExternalTextureSource {
         color: Option<Arc<denial_color::color_space::SurfaceColor>>,
         /// See `ExternalTextureSource::opaque`.
         opaque: bool,
+        /// See `ExternalTextureSource::window_opaque`.
+        window_opaque: bool,
     },
     Shm(ShmTextureFrame),
 }
@@ -418,6 +424,18 @@ impl ExternalTextureSource {
             Self::Dmabuf { opaque, .. } => *opaque,
             Self::Shm(frame) => frame.opaque,
         }
+    }
+
+    /// The surface shows these pixels at full opacity and its opaque region
+    /// covers all of it within its window geometry: a window, which shows
+    /// only that part, hides what lies under it. Shadow margins around the
+    /// geometry may be translucent. Implied by `opaque`.
+    pub fn window_opaque(&self) -> bool {
+        self.opaque()
+            || match self {
+                Self::Dmabuf { window_opaque, .. } => *window_opaque,
+                Self::Shm(frame) => frame.window_opaque,
+            }
     }
 
     pub fn generation(&self) -> u64 {

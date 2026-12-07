@@ -919,6 +919,7 @@ impl FlutterGlHandler {
                 feedback: None,
                 color: None,
                 opaque: false,
+                window_opaque: false,
             };
             let mut output = self
                 .prepare_source_with_gl(texture_id, source)

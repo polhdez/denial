@@ -2147,6 +2147,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
             feedback: None,
             color: None,
             opaque: false,
+            window_opaque: false,
         },
     };
     let mut state = super::lock(&composer.state);

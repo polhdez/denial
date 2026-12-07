@@ -1904,6 +1904,7 @@ impl FlutterGlHandler {
                 feedback: _,
                 color: _,
                 opaque: _,
+                window_opaque: _,
             } => {
                 let dmabuf_width = dmabuf.width();
                 let dmabuf_height = dmabuf.height();
