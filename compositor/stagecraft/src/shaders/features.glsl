@@ -40,6 +40,10 @@ layout(constant_id = 0) const uint kFeatures = 0xffffffffu;
 // A material's colour transform (tint, saturation, brightness) where it is
 // not the identity.
 #define FEATURE_COLOR 8192u
+// A window's edges: its rounded, antialiased coverage and its frame.
+// Cleared, a pipeline draws only a window's interior, past its corners and
+// antialiased edges (`record::Draw::interior`), where they do not show.
+#define FEATURE_EDGE 16384u
 
 #define HAS(feature) ((kFeatures & (feature)) != 0u)
 #endif

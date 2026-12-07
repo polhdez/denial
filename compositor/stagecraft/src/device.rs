@@ -24,7 +24,9 @@ use std::{
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
-use super::record::{ClipRecord, Draw, FEATURES_ALL, FrostPlan, Glass, GlassPass};
+use super::record::{
+    self, ClipRecord, Draw, FEATURE_EDGE, FEATURES_ALL, FrostPlan, Glass, GlassPass,
+};
 use super::shell_queue;
 
 type Result<T> = std::result::Result<T, String>;
@@ -340,6 +342,10 @@ fn ycbcr_key(
         },
     }
 }
+
+/// The fewest interior pixels for which a window draws in pieces: not worth
+/// the extra draws for a small one.
+const WINDOW_PIECES_MIN: i32 = 128 * 128;
 
 /// The DRM format modifiers `physical` has for `format`.
 fn query_modifiers(
@@ -3626,6 +3632,47 @@ impl Frame {
                         .fold(0, |features, draw| features | draw.features(clips))
                 };
                 let glass_features = |record: u32| glasses[record as usize].features(clips);
+                // The area as framebuffer pixels (left, top, right, bottom).
+                let area_pixels = [
+                    area.offset.x,
+                    area.offset.y,
+                    area.offset.x + area.extent.width as i32,
+                    area.offset.y + area.extent.height as i32,
+                ];
+                let scissor = |[x0, y0, x1, y1]: [i32; 4]| vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                };
+                // Target pixels as framebuffer pixels (rows H - y) within the
+                // area; None when none are.
+                let in_area = |[left, top, right, bottom]: [i32; 4]| {
+                    let rect = record::pixels_intersect(
+                        [left, height as i32 - bottom, right, height as i32 - top],
+                        area_pixels,
+                    );
+                    (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+                };
+                // A lone window's interior (`Draw::interior`) as framebuffer
+                // rectangles in the area, when it is large enough to draw
+                // apart.
+                let window_interior = |draw: &Draw| {
+                    if into.size != (width, height) {
+                        return None;
+                    }
+                    let inner: Vec<[i32; 4]> = draw
+                        .interior((width, height))?
+                        .into_iter()
+                        .filter_map(in_area)
+                        .collect();
+                    let whole: i32 = inner
+                        .iter()
+                        .map(|[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0))
+                        .sum();
+                    (whole >= WINDOW_PIECES_MIN).then_some(inner)
+                };
                 begin(into, area, vk::AttachmentLoadOp::CLEAR);
                 pipeline.set(vk::Pipeline::null());
                 let mut bound: Option<(vk::ImageView, bool, vk::ImageView)> = None;
@@ -3698,7 +3745,35 @@ impl Frame {
                                     bound = Some(key);
                                 }
                             }
-                            d.cmd_draw(command, 4, count, 0, first);
+                            // A window alone in its batch draws its interior
+                            // with the light pipeline (without FEATURE_EDGE),
+                            // its corners and edges with the full one: every
+                            // pixel once, as one draw would.
+                            let inner = (batch.layers.is_none() && count == 1)
+                                .then(|| window_interior(&draws[first as usize]))
+                                .flatten();
+                            match inner {
+                                Some(inner) => {
+                                    let full = pipeline.get();
+                                    use_pipeline(gpu.pipeline_with(
+                                        Program::ComposeSingle,
+                                        into.format,
+                                        &batch.image,
+                                        features & !FEATURE_EDGE,
+                                    )?);
+                                    for &rect in &inner {
+                                        d.cmd_set_scissor(command, 0, &[scissor(rect)]);
+                                        d.cmd_draw(command, 4, 1, 0, first);
+                                    }
+                                    use_pipeline(full);
+                                    for rect in record::pixels_outside(area_pixels, &inner) {
+                                        d.cmd_set_scissor(command, 0, &[scissor(rect)]);
+                                        d.cmd_draw(command, 4, 1, 0, first);
+                                    }
+                                    d.cmd_set_scissor(command, 0, &[area]);
+                                }
+                                None => d.cmd_draw(command, 4, count, 0, first),
+                            }
                             instances.set(instances.get() + count);
                             stamp(Some(match draws[first as usize].kind() {
                                 super::record::KIND_SLICE if batch.nearest => gpu_timing::DRAWS,
