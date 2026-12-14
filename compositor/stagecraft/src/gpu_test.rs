@@ -2472,6 +2472,32 @@ fn a_draw_split_around_a_cover_draws_the_same_pixels() {
     assert!(read(&rig.target_buffer) == expected, "split pixels differ");
 }
 
+/// The pass's first opaque fill over the whole target stays whole under a
+/// cover, so it folds into the hardware clear; behind an earlier step it is
+/// cut around the cover as any other fill.
+#[test]
+fn a_leading_fill_stays_whole_for_the_clear() {
+    let (w, h) = (W as f32, H as f32);
+    let fill = record::Shape::rect([0.0, 0.0, w, h], [0.0, 0.0, 0.0, 1.0], false);
+    let cover = record::Shape::rect([20.0, 9.0, w - 30.0, h - 10.0], [1.0; 4], false);
+    let staged = |steps: Vec<Step>| {
+        let mut staged = empty_staged(1);
+        staged.shapes = vec![fill, cover, fill];
+        staged.steps = steps;
+        super::cull(&mut staged, (W, H));
+        staged
+    };
+    let leading = staged(vec![Step::Shapes { first: 0, count: 2 }]);
+    assert_eq!(leading.split_draws, 0);
+    assert_eq!(leading.shapes[0].quad, fill.quad);
+    let later = staged(vec![
+        Step::Shapes { first: 2, count: 1 },
+        Step::Shapes { first: 0, count: 1 },
+        Step::Shapes { first: 1, count: 1 },
+    ]);
+    assert_eq!(later.split_draws, 1);
+}
+
 /// Every pixel an opaque window claims to cover is the client's colour
 /// alone, at its antialiased edges too: what the window hides below may go
 /// undrawn.

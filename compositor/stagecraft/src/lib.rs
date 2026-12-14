@@ -6769,6 +6769,9 @@ trait DirectQuad: Copy {
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         None
     }
+    fn solid_rect(&self) -> Option<[f32; 4]> {
+        None
+    }
 }
 
 impl DirectQuad for record::Shape {
@@ -6787,6 +6790,9 @@ impl DirectQuad for record::Shape {
     }
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         (self.is_flat_solid_rect() && self.effective_alpha() >= 1.0 - 1e-4).then_some(self.rect)
+    }
+    fn solid_rect(&self) -> Option<[f32; 4]> {
+        self.is_flat_solid_rect().then_some(self.rect)
     }
 }
 
@@ -6818,6 +6824,7 @@ fn cull_direct_step<T: DirectQuad>(
     mut above_below: Option<&mut Vec<[i32; 4]>>,
     reads: &[[i32; 4]],
     cull_off_target: bool,
+    leading: bool,
     runs: &mut Vec<(u32, u32)>,
     split: &mut RectSplitScratch,
     mut emit: impl FnMut(u32, u32),
@@ -6832,6 +6839,34 @@ fn cull_direct_step<T: DirectQuad>(
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let axis_aligned = is_axis_aligned(output_from_scene);
     let m = output_from_scene.0;
+    // The pass's first fills over the whole target become its hardware clear
+    // (`fold_leading_clear`): from the last opaque one, which hides all below
+    // it, through the fills right above. Cut around the covers above, they
+    // would be drawn instead.
+    let mut clear_run = 0..0;
+    if leading && axis_aligned {
+        let fills = |rect: Option<[f32; 4]>| {
+            rect.is_some_and(|rect| {
+                record::pixels_contain(
+                    scene_rect_inner_cover(output_from_scene, rect, target),
+                    target,
+                )
+            })
+        };
+        for index in first..first + count {
+            let item = &items[index as usize];
+            if item.quad() == [0.0; 4] {
+                continue;
+            }
+            if fills(item.opaque_rect()) {
+                clear_run = index..index + 1;
+            } else if !clear_run.is_empty() && clear_run.end == index && fills(item.solid_rect()) {
+                clear_run.end = index + 1;
+            } else if !clear_run.is_empty() {
+                break;
+            }
+        }
+    }
     let mut shown = 0u32;
     runs.clear();
     let mut end = first + count;
@@ -6855,6 +6890,7 @@ fn cull_direct_step<T: DirectQuad>(
         }
         shown += 1;
         if axis_aligned
+            && !clear_run.contains(&index)
             && item.can_split()
             && splittable_pieces_with_scratch(
                 bf,
@@ -7009,6 +7045,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 Some(above_below),
                 reads,
                 true,
+                steps.is_empty(),
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7036,6 +7073,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 Some(above_below),
                 reads,
                 true,
+                false,
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7282,6 +7320,7 @@ fn cull_after_frosts_with_scratch(
                 None,
                 &[],
                 false,
+                steps.is_empty(),
                 runs,
                 split,
                 |r_first, r_count| {
@@ -7308,6 +7347,7 @@ fn cull_after_frosts_with_scratch(
                 above,
                 None,
                 &[],
+                false,
                 false,
                 runs,
                 split,
