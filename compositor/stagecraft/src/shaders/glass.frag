@@ -18,7 +18,18 @@ layout(set = 1, binding = 0) uniform sampler2D frost_texture;
 // per pixel).
 layout(push_constant) uniform GlassPass {
   uint record;
+  float bevel_width_scale;
+  float thickness;
+  float opacity;
+  vec4 radii;
+  vec4 interior;
+  vec4 normal_transform;
+  vec4 half_size_light;
+  vec4 frost;
+  vec4 frost_limits;
+  vec4 to_material0;
 } pass;
+#define GLASS_PUSH pass
 
 layout(location = 0) in vec2 v_target;
 layout(location = 1) in vec3 v_scene;
@@ -49,12 +60,12 @@ void main() {
   // Frozen glass's overlay within the surface, over the faded material;
   // a no-op for every other material.
   if (!HAS(FEATURE_OVERLAY)) {
-    frag_color = material * GLASS.opacity * clip * bounds;
+    frag_color = material * GLASS_PUSH.opacity * clip * bounds;
     return;
   }
   const mediump vec4 raw_overlay = GLASS.overlay;
   const mediump vec4 overlay = raw_overlay * glass_coverage;
   const mediump float mat_op = GLASS.material_opacity;
-  const mediump float total_op = GLASS.opacity * clip * bounds;
+  const mediump float total_op = GLASS_PUSH.opacity * clip * bounds;
   frag_color = (overlay + material * mat_op * (1.0 - overlay.a)) * total_op;
 }

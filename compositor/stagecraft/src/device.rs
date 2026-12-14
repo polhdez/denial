@@ -6928,7 +6928,7 @@ impl<'a> PassRecorder<'a> {
                 }
             }
             if !glass_rects.is_empty() {
-                self.push(&record);
+                self.push(&g.pass(record));
                 self.use_program_with(Program::Glass, g.features(scene.clips))?;
                 for &r in glass_rects.as_slice() {
                     self.set_scissor(r);

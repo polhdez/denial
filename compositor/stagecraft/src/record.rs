@@ -2481,6 +2481,26 @@ pub(super) struct GlassFlatPass {
 
 const _: () = assert!(std::mem::size_of::<GlassFlatPass>() == 96);
 
+/// Push constants for `glass.frag` (128 bytes): the record and the fields it
+/// reads most, which cost registers when loaded from the record buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GlassPass {
+    record: u32,
+    bevel_width_scale: f32,
+    thickness: f32,
+    opacity: f32,
+    radii: [f32; 4],
+    interior: [f32; 4],
+    normal_transform: [f32; 4],
+    half_size_light: [f32; 4],
+    frost: [f32; 4],
+    frost_limits: [f32; 4],
+    to_material0: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GlassPass>() == 128);
+
 /// Push constants for `window_glass_flat.vert` / `window_glass_flat.frag` (120 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2524,6 +2544,23 @@ impl Glass {
             features |= FEATURE_BOUNDS;
         }
         features
+    }
+
+    /// Push constants for `glass.frag` drawing this material, record `record`.
+    pub(super) fn pass(&self, record: u32) -> GlassPass {
+        GlassPass {
+            record,
+            bevel_width_scale: self.bevel_width_scale,
+            thickness: self.thickness,
+            opacity: self.opacity,
+            radii: self.radii,
+            interior: self.interior,
+            normal_transform: self.normal_transform,
+            half_size_light: self.half_size_light,
+            frost: self.frost,
+            frost_limits: self.frost_limits,
+            to_material0: self.to_material0,
+        }
     }
 
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
