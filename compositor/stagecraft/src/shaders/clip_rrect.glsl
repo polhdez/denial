@@ -1,6 +1,16 @@
 #ifndef CLIP_RRECT_GLSL
 #define CLIP_RRECT_GLSL
 
+// Programs specialized by features.glsl (included first) leave out the clip
+// code their batch has no use for; the others keep all of it.
+#ifdef FEATURES_GLSL
+#define CLIP_WHEN(feature, cond) (HAS(feature) && (cond))
+#define CLIP_UNLESS(feature, cond) (!HAS(feature) || (cond))
+#else
+#define CLIP_WHEN(feature, cond) (cond)
+#define CLIP_UNLESS(feature, cond) (cond)
+#endif
+
 // One physical pixel of antialiasing, as Impeller's analytic edges.
 float edge(float distance) {
   return clamp(0.5 - distance / max(fwidth(distance), 0.00001), 0.0, 1.0);
@@ -24,7 +34,8 @@ int edgeWindingDelta(vec4 e, vec2 p) {
 // Axis-aligned rect/rrect clip coverage at `q`, shared by clip_coverage.glsl
 // and shape_simple.frag (-DWITH_CLIPS).
 float rrectClipCoverage(vec2 q, vec4 rect, vec4 radii_top, vec4 radii_bottom) {
-  if (all(equal(radii_top, vec4(0.0))) && all(equal(radii_bottom, vec4(0.0)))) {
+  if (CLIP_UNLESS(FEATURE_RRECT,
+                  all(equal(radii_top, vec4(0.0))) && all(equal(radii_bottom, vec4(0.0))))) {
     // Hard edges: a pixel is in when its centre is, as a non-AA clip.
     return (q.x >= rect.x && q.x < rect.z && q.y >= rect.y && q.y < rect.w)
                ? 1.0

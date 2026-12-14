@@ -27,7 +27,7 @@ float clipCoverage(Clip clip, vec2 scene) {
   const vec3 p = vec3(scene, 1.0);
   const float w = dot(clip.m2.xyz, p);
   const vec2 q = vec2(dot(clip.m0.xyz, p), dot(clip.m1.xyz, p)) / w;
-  if (clip.path.w != 0u) {
+  if (CLIP_WHEN(FEATURE_PATH, clip.path.w != 0u)) {
     return pathCoverage(clip.path, clip.rect, q);
   }
   return rrectClipCoverage(q, clip.rect, clip.radii_top, clip.radii_bottom);
@@ -41,6 +41,11 @@ float drawClipsCoverage(Clip head, uint first, uint count, vec2 scene) {
     return 1.0;
   }
   float coverage = clipCoverage(head, scene);
+#ifdef FEATURES_GLSL
+  if (!HAS(FEATURE_CLIPS)) {
+    return coverage;
+  }
+#endif
   for (uint i = 1u; i < count; ++i) {
     coverage *= clipCoverage(clips[first + i], scene);
   }
@@ -49,6 +54,11 @@ float drawClipsCoverage(Clip head, uint first, uint count, vec2 scene) {
 
 // The product of `count` clips from `first`.
 float clipsCoverage(uint first, uint count, vec2 scene) {
+#ifdef FEATURES_GLSL
+  if (!HAS(FEATURE_CLIPS)) {
+    return count == 0u ? 1.0 : clipCoverage(clips[first], scene);
+  }
+#endif
   float coverage = 1.0;
   for (uint i = 0u; i < count; ++i) {
     coverage *= clipCoverage(clips[first + i], scene);

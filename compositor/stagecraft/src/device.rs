@@ -970,9 +970,9 @@ pub(super) struct GpuInner {
     pipeline_cache_path: Option<std::path::PathBuf>,
     /// Set whenever a graphics or compute pipeline was compiled in this session.
     pipeline_cache_dirty: AtomicBool,
-    /// By program, target format and pipeline layout (the shared one, or a
-    /// YCbCr conversion's).
-    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout), vk::Pipeline>>,
+    /// By program, target format, pipeline layout (the shared one, or a
+    /// YCbCr conversion's) and feature set (`shaders/features.glsl`).
+    pipelines: Mutex<HashMap<(Program, vk::Format, vk::PipelineLayout, u32), vk::Pipeline>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
@@ -1868,12 +1868,23 @@ impl GpuInner {
     }
 
     pub(super) fn pipeline(&self, program: Program, format: vk::Format) -> Result<vk::Pipeline> {
+        self.pipeline_with(program, format, super::record::FEATURES_ALL)
+    }
+
+    /// The pipeline of `program` made for draws that need no more than
+    /// `features` (`record::Draw::features`).
+    pub(super) fn pipeline_with(
+        &self,
+        program: Program,
+        format: vk::Format,
+        features: u32,
+    ) -> Result<vk::Pipeline> {
         let layout = if program.is_bindless() {
             self.bindless_layout
         } else {
             self.layout
         };
-        self.pipeline_in(program, format, layout)
+        self.pipeline_in(program, format, layout, features)
     }
 
     /// Lazily created compute pipeline for the single-dispatch fused frost
@@ -1908,8 +1919,9 @@ impl GpuInner {
         program: Program,
         format: vk::Format,
         image: &Image,
+        features: u32,
     ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout_for(image))
+        self.pipeline_in(program, format, self.layout_for(image), features)
     }
 
     /// The pipeline layout that samples `image` at binding 0.
@@ -1922,21 +1934,36 @@ impl GpuInner {
         program: Program,
         format: vk::Format,
         layout: vk::PipelineLayout,
+        features: u32,
     ) -> Result<vk::Pipeline> {
         let mut pipelines = lock(&self.pipelines);
-        if let Some(pipeline) = pipelines.get(&(program, format, layout)) {
+        if let Some(pipeline) = pipelines.get(&(program, format, layout, features)) {
             return Ok(*pipeline);
         }
         let (vertex, fragment) = self.modules[program as usize];
+        // The fragment program's `kFeatures` (constant 0); left out, every
+        // feature stays on.
+        let feature_entries = [vk::SpecializationMapEntry::default()
+            .constant_id(0)
+            .offset(0)
+            .size(std::mem::size_of::<u32>())];
+        let feature_data = features.to_ne_bytes();
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&feature_entries)
+            .data(&feature_data);
+        let mut fragment_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fragment)
+            .name(c"main");
+        if features != super::record::FEATURES_ALL {
+            fragment_stage = fragment_stage.specialization_info(&specialization);
+        }
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(vertex)
                 .name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fragment)
-                .name(c"main"),
+            fragment_stage,
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         // Quads are 4-vertex strips; the frost passes draw one fullscreen triangle.
@@ -1986,7 +2013,7 @@ impl GpuInner {
         }
         .map_err(|(_, e)| vk_error("pipeline", e))?[0];
         self.pipeline_cache_dirty.store(true, Ordering::Release);
-        pipelines.insert((program, format, layout), pipeline);
+        pipelines.insert((program, format, layout, features), pipeline);
         Ok(pipeline)
     }
 
@@ -3345,6 +3372,14 @@ impl<'a> FormatPipelines<'a> {
             *slot = self.gpu.pipeline(program, self.format)?;
         }
         Ok(*slot)
+    }
+
+    /// `program` made for draws that need no more than `features`.
+    fn get_with(&mut self, program: Program, features: u32) -> Result<vk::Pipeline> {
+        if features == super::record::FEATURES_ALL {
+            return self.get(program);
+        }
+        self.gpu.pipeline_with(program, self.format, features)
     }
 }
 
@@ -6770,23 +6805,35 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn use_program(&mut self, program: Program) -> Result<()> {
+        // SAFETY: upheld by caller.
+        unsafe { self.use_program_with(program, super::record::FEATURES_ALL) }
+    }
+
+    /// `use_program` with the pipeline made for no more than `features`.
+    unsafe fn use_program_with(&mut self, program: Program, features: u32) -> Result<()> {
         let layout = if program.is_bindless() {
             self.gpu.bindless_layout
         } else {
             self.gpu.layout
         };
-        let wanted = self.pipelines.get(program)?;
+        let wanted = self.pipelines.get_with(program, features)?;
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
     }
 
-    unsafe fn use_program_for(&mut self, program: Program, image: &Image) -> Result<()> {
+    unsafe fn use_program_for(
+        &mut self,
+        program: Program,
+        image: &Image,
+        features: u32,
+    ) -> Result<()> {
         let layout = self.gpu.layout_for(image);
         let wanted = if image.ycbcr.is_some() {
-            self.gpu.pipeline_for(program, self.into.format, image)?
+            self.gpu
+                .pipeline_for(program, self.into.format, image, features)?
         } else {
-            self.pipelines.get(program)?
+            self.pipelines.get_with(program, features)?
         };
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
@@ -6882,7 +6929,7 @@ impl<'a> PassRecorder<'a> {
             }
             if !glass_rects.is_empty() {
                 self.push(&record);
-                self.use_program(Program::Glass)?;
+                self.use_program_with(Program::Glass, g.features(scene.clips))?;
                 for &r in glass_rects.as_slice() {
                     self.set_scissor(r);
                     d.cmd_draw(command, 4, 1, 0, record);
@@ -6901,10 +6948,14 @@ impl<'a> PassRecorder<'a> {
         let scene = self.scene;
         let first = batch.first.max(self.from);
         let count = batch.first + batch.count - first;
+        // What the batch's draws need: its compose program is made for that.
+        let features = (first..first + count).fold(0, |features, i| {
+            features | scene.draws[i as usize].features(scene.clips)
+        });
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
             if batch.layers.is_some() {
-                self.use_program(Program::ComposeLayered)?;
+                self.use_program_with(Program::ComposeLayered, features)?;
                 self.ensure_bound_image(batch, true);
                 for draw_index in first..first + count {
                     self.push(&draw_index);
@@ -6922,7 +6973,7 @@ impl<'a> PassRecorder<'a> {
                     let d0 = &scene.draws[first as usize];
                     match batch.image.ycbcr {
                         Some(_) => {
-                            self.use_program_for(Program::ComposeSingle, &batch.image)?;
+                            self.use_program_for(Program::ComposeSingle, &batch.image, features)?;
                             self.push(&first);
                         }
                         None if d0.is_simple_slice() => {
@@ -6962,7 +7013,10 @@ impl<'a> PassRecorder<'a> {
                                         for strip in subtract_rect_strips(outer, inner) {
                                             if !pushed {
                                                 self.push(&first);
-                                                self.use_program(Program::ComposeSingle)?;
+                                                self.use_program_with(
+                                                    Program::ComposeSingle,
+                                                    features,
+                                                )?;
                                                 pushed = true;
                                             }
                                             self.set_scissor(strip);
@@ -6976,12 +7030,12 @@ impl<'a> PassRecorder<'a> {
                                     return Ok(());
                                 }
                             }
-                            self.use_program(Program::ComposeSingle)?;
+                            self.use_program_with(Program::ComposeSingle, features)?;
                             self.push(&first);
                         }
                     }
                 } else if batch.image.ycbcr.is_some() {
-                    self.use_program_for(Program::Compose, &batch.image)?;
+                    self.use_program_for(Program::Compose, &batch.image, features)?;
                 } else if (first..first + count)
                     .all(|i| scene.draws[i as usize].is_simple_slice())
                 {
@@ -6996,7 +7050,7 @@ impl<'a> PassRecorder<'a> {
                         Program::SliceSimpleBatch
                     })?;
                 } else {
-                    self.use_program(Program::Compose)?;
+                    self.use_program_with(Program::Compose, features)?;
                 }
                 self.ensure_bound_image(batch, need_look);
             }
@@ -7330,6 +7384,8 @@ impl<'a> PassRecorder<'a> {
         let size = self.size;
         let d_win = &scene.draws[window.draw as usize];
         let glass = &scene.glasses[material.record as usize];
+        // What the window and its material need: the program is made for it.
+        let features = d_win.features(scene.clips) | glass.features(scene.clips);
         let opaque_covers =
             if self.from == 0 && window.layers.is_none() && window.image.ycbcr.is_none() {
                 d_win.window_glass_opaque_covers(glass, window.opaque_surface, size)
@@ -7369,9 +7425,9 @@ impl<'a> PassRecorder<'a> {
             if window.layers.is_some() || window.image.ycbcr.is_some() {
                 self.push(&win_push);
                 if window.layers.is_some() {
-                    self.use_program(Program::WindowGlassLayered)?;
+                    self.use_program_with(Program::WindowGlassLayered, features)?;
                 } else {
-                    self.use_program_for(Program::WindowGlass, &window.image)?;
+                    self.use_program_for(Program::WindowGlass, &window.image, features)?;
                 }
                 for &mat_area in vis_areas {
                     self.set_scissor(mat_area);
@@ -7412,7 +7468,7 @@ impl<'a> PassRecorder<'a> {
                                     self.push(&win_push);
                                     pushed_strip = true;
                                 }
-                                self.use_program(wg_program(strip))?;
+                                self.use_program_with(wg_program(strip), features)?;
                                 self.set_scissor(strip);
                                 d.cmd_draw(command, 4, 1, 0, window.draw);
                             }
@@ -7420,7 +7476,7 @@ impl<'a> PassRecorder<'a> {
                         }
                     }
                     self.push(&win_push);
-                    self.use_program(wg_program(outer))?;
+                    self.use_program_with(wg_program(outer), features)?;
                     self.set_scissor(outer);
                     d.cmd_draw(command, 4, 1, 0, window.draw);
                 }

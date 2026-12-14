@@ -131,7 +131,7 @@ vec3 sampleLook(vec3 rgb) {
 // WIN_PARAMS.w >= 1.0: full ColorGrade at color_grades[uint(WIN_PARAMS.w) - 1u].
 mediump vec4 graded(vec4 color) {
   const float mode = WIN_PARAMS.w;
-  if (mode == 0.0) {
+  if (mode == 0.0 || !HAS(FEATURE_GRADE)) {
     return color;
   }
   const float alpha = color.a;
@@ -201,7 +201,7 @@ void windowCoverage(vec2 local, out float outer, out float inner) {
   const float radius = WIN_PARAMS.x;
   const float inv_pixel = invLocalPixel(local);
   outer = roundedCoverage(local, window, radius, inv_pixel);
-  if (all(equal(window, content))) {
+  if (!HAS(FEATURE_CONTENT) || all(equal(window, content))) {
     inner = outer;
   } else {
     const float inset = max(content.x - window.x, 0.0);
@@ -277,7 +277,7 @@ mediump vec4 windowSurface(vec2 uv, float inner) {
     if (inCoverage(uv)) {
       return graded(textureLod(surface_texture, clamp(uv, limits.xy, limits.zw), 0.0)) * surface_op;
     }
-    if (inStrip(uv)) {
+    if (HAS(FEATURE_STRIP) && inStrip(uv)) {
       return stripColor() * surface_op;
     }
   }

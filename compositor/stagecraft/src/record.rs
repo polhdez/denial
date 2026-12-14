@@ -19,6 +19,52 @@ pub(super) const KIND_SLICE: u32 = 0;
 pub(super) const KIND_TEXTURE: u32 = 1;
 pub(super) const KIND_WINDOW: u32 = 2;
 
+/// What a draw needs of its program, the bits of `shaders/features.glsl`:
+/// a pipeline made for a batch's union leaves out the rest.
+pub(super) const FEATURE_SLICE: u32 = 1;
+pub(super) const FEATURE_WINDOW: u32 = 2;
+pub(super) const FEATURE_CLIP: u32 = 4;
+pub(super) const FEATURE_CLIPS: u32 = 8;
+pub(super) const FEATURE_PATH: u32 = 16;
+pub(super) const FEATURE_RRECT: u32 = 32;
+pub(super) const FEATURE_GRADE: u32 = 64;
+pub(super) const FEATURE_STRIP: u32 = 128;
+pub(super) const FEATURE_CONTENT: u32 = 256;
+pub(super) const FEATURE_GLASS: u32 = 512;
+pub(super) const FEATURE_DISPERSION: u32 = 1024;
+pub(super) const FEATURE_COLOR: u32 = 2048;
+pub(super) const FEATURE_SHAPED: u32 = 4096;
+pub(super) const FEATURE_OVERLAY: u32 = 8192;
+pub(super) const FEATURE_BOUNDS: u32 = 16384;
+/// Every feature: the unspecialized program.
+pub(super) const FEATURES_ALL: u32 = u32::MAX;
+
+/// The clip features (`FEATURE_CLIP` and on) of `count` clips from `first`
+/// among the frame's `clips`.
+fn clip_features(clips: &[ClipRecord], first: u32, count: u32) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let mut features = FEATURE_CLIP;
+    if count > 1 {
+        features |= FEATURE_CLIPS;
+    }
+    let first = first as usize;
+    let Some(run) = clips.get(first..first + count as usize) else {
+        // Clips this frame does not hold: allow any kind.
+        return features | FEATURE_PATH | FEATURE_RRECT;
+    };
+    for clip in run {
+        if clip.path[3] != 0 {
+            features |= FEATURE_PATH;
+        }
+        if clip.radii_top != [0.0; 4] || clip.radii_bottom != [0.0; 4] {
+            features |= FEATURE_RRECT;
+        }
+    }
+    features
+}
+
 /// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
 /// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
 fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
@@ -1079,6 +1125,26 @@ impl Draw {
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]
+    }
+
+    /// What this draw needs of the compose programs (`FEATURE_*`), with
+    /// `clips` the frame's clip records its span names.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let mut features = clip_features(clips, self.clip_first, self.flags[1]);
+        if self.flags[0] != KIND_WINDOW {
+            features |= FEATURE_SLICE;
+        } else if self.window != self.content {
+            features |= FEATURE_WINDOW | FEATURE_CONTENT;
+        } else {
+            features |= FEATURE_WINDOW;
+        }
+        if self.params[3] != 0.0 {
+            features |= FEATURE_GRADE;
+        }
+        if self.strip[2] > self.strip[0] {
+            features |= FEATURE_STRIP;
+        }
+        features
     }
 
     /// True when this draw is an unclipped, ungraded slice or texture without
@@ -2435,6 +2501,31 @@ pub(super) struct WindowGlassFlatPass {
 const _: () = assert!(std::mem::size_of::<WindowGlassFlatPass>() == 120);
 
 impl Glass {
+    /// What this material needs of the glass programs (`FEATURE_*`), with
+    /// `clips` the frame's clip records its span names.
+    pub(super) fn features(&self, clips: &[ClipRecord]) -> u32 {
+        let mut features = clip_features(clips, self.clip_first, self.clip_count);
+        if self.mode != 0 {
+            features |= FEATURE_GLASS;
+        }
+        if self.dispersion > 0.0 {
+            features |= FEATURE_DISPERSION;
+        }
+        if self.color_identity == 0 {
+            features |= FEATURE_COLOR;
+        }
+        if self.shaped_blur != 0 {
+            features |= FEATURE_SHAPED;
+        }
+        if self.overlay != [0.0; 4] || self.material_opacity != 1.0 {
+            features |= FEATURE_OVERLAY;
+        }
+        if self.has_material_bounds != 0 {
+            features |= FEATURE_BOUNDS;
+        }
+        features
+    }
+
     /// Push constants for `glass_flat.frag` (zero SSBO traffic in fragment).
     pub(super) fn flat_pass(&self) -> GlassFlatPass {
         let is_glass = self.mode == MODE_GLASS;

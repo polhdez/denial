@@ -7,6 +7,7 @@ precision highp int;
 // surface (glass_shading.glsl). The output is premultiplied and blended
 // over the scene: at the surface's antialiased edge that is Impeller's
 // mix(scene, material, coverage) for an opaque frost.
+#include "features.glsl"
 #include "glass.glsl"
 #include "clip_coverage.glsl"
 
@@ -28,13 +29,14 @@ layout(location = 0) out mediump vec4 frag_color;
 void main() {
   glass_index = pass.record;
   float clip = 1.0;
-  if (GLASS.clip_count > 0u) {
+  if (HAS(FEATURE_CLIP) && GLASS.clip_count > 0u) {
     clip = clipsCoverage(GLASS.clip_first, GLASS.clip_count, v_scene.xy / v_scene.z);
   }
   // No discard: derivatives stay defined for the whole quad.
   // A turned blur's edge, antialiased over one physical pixel as
   // Impeller's analytic edges; before any branch, it takes derivatives.
-  const float bounds = GLASS.shaped_blur != 0u ? edge(boundsDistance(v_target)) : 1.0;
+  const float bounds =
+      HAS(FEATURE_SHAPED) && GLASS.shaped_blur != 0u ? edge(boundsDistance(v_target)) : 1.0;
   // glass_shading.glsl uses explicit textureLod(..., 0.0) and analytic SDFs
   // without derivatives, so pixels clipped out (e.g. outside a WaterReveal
   // path) can skip all frost reads and lighting math safely.
@@ -42,9 +44,14 @@ void main() {
     frag_color = vec4(0.0);
     return;
   }
-  const mediump vec4 material = GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
+  const mediump vec4 material =
+      HAS(FEATURE_GLASS) && GLASS.mode == kModeGlass ? glass(v_target) : sampleFrost(v_target);
   // Frozen glass's overlay within the surface, over the faded material;
   // a no-op for every other material.
+  if (!HAS(FEATURE_OVERLAY)) {
+    frag_color = material * GLASS.opacity * clip * bounds;
+    return;
+  }
   const mediump vec4 raw_overlay = GLASS.overlay;
   const mediump vec4 overlay = raw_overlay * glass_coverage;
   const mediump float mat_op = GLASS.material_opacity;
